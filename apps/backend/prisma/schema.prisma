@@ -44,6 +44,10 @@ model User {
   oauth_id       String?        // Google sub ID
   refreshTokens  RefreshToken[]
   settings       UserSettings?
+  notifications  Notification[]
+  auditLogs      AuditLog[]
+  assignedAlerts Alert[]        @relation("AlertAssignee")
+  reviewedAlerts Alert[]        @relation("AlertReviewer")
   createdAt      DateTime       @default(now())
   updatedAt      DateTime       @updatedAt
 
@@ -167,6 +171,7 @@ model PersonRoomMovement {
   timestamp DateTime
   message String
   alert_id String?
+  alert Alert? @relation(fields: [alert_id], references: [id], onDelete: SetNull)
   @@index([person_id, timestamp])
   @@index([timestamp])
 }
@@ -239,7 +244,7 @@ model FaceEvent {
   camera_id String
   camera    Camera   @relation(fields: [camera_id], references: [id], onDelete: Cascade)
   person_id String?
-  person    Person?  @relation(fields: [person_id], references: [id])
+  person    Person?  @relation(fields: [person_id], references: [id], onDelete: SetNull)
   confidence Float
   timestamp DateTime @default(now())
 
@@ -259,10 +264,13 @@ model Alert {
   camera     Camera?      @relation(fields: [camera_id], references: [id])
   zone_id    String?
   assignee_id String?
+  assignee   User?        @relation("AlertAssignee", fields: [assignee_id], references: [id], onDelete: SetNull)
   review_status String @default("PENDING")
   reviewed_by String?
+  reviewer   User?        @relation("AlertReviewer", fields: [reviewed_by], references: [id], onDelete: SetNull)
   reviewed_at DateTime?
   review_note String?
+  roomMovements PersonRoomMovement[]
   sent_at    DateTime     @default(now())
 
   @@index([status])
@@ -273,6 +281,7 @@ model Alert {
 model AuditLog {
   id          String   @id @default(uuid())
   user_id     String?
+  user        User?    @relation(fields: [user_id], references: [id], onDelete: SetNull)
   action      String
   resource    String
   resource_id String?
@@ -317,7 +326,6 @@ model RefreshToken {
   createdAt DateTime @default(now())
 
   @@index([user_id])
-  @@index([token])
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -408,6 +416,7 @@ model AlertRuleSchedule {
 model Notification {
   id          String   @id @default(uuid())
   user_id     String
+  user        User     @relation(fields: [user_id], references: [id], onDelete: Cascade)
   title       String
   message     String
   type        String   // 'alert', 'system', 'camera'
