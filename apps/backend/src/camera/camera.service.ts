@@ -1,4 +1,11 @@
-import { Injectable, Optional, NotFoundException, Inject, forwardRef } from '@nestjs/common';
+import {
+  Injectable,
+  Optional,
+  NotFoundException,
+  BadRequestException,
+  Inject,
+  forwardRef,
+} from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { Camera, CameraStatus } from '@prisma/client';
 import { CreateCameraDto } from './dto/create-camera.dto';
@@ -6,7 +13,10 @@ import { UpdateCameraDto } from './dto/update-camera.dto';
 import { BulkImportCamerasDto } from './dto/bulk-import-cameras.dto';
 import { EventsGateway } from '../events/events.gateway';
 import { ConfigService } from '@nestjs/config';
-import { CameraCredentials, validateCameraUrl } from '../common/utils/camera-credentials';
+import {
+  CameraCredentials,
+  validateCameraUrl,
+} from '../common/utils/camera-credentials';
 import { randomUUID } from 'crypto';
 
 // Forward reference avoids circular module dependency
@@ -19,7 +29,9 @@ export class CameraService {
   constructor(
     private prisma: PrismaService,
     private configService: ConfigService,
-    @Optional() @Inject(forwardRef(() => EventsGateway)) private gateway?: EventsGateway,
+    @Optional()
+    @Inject(forwardRef(() => EventsGateway))
+    private gateway?: EventsGateway,
   ) {
     this.credentials = new CameraCredentials(this.configService);
   }
@@ -28,8 +40,12 @@ export class CameraService {
     return {
       ...camera,
       rtsp_url: this.credentials.decrypt(camera.rtsp_url),
-      detect_url: camera.detect_url ? this.credentials.decrypt(camera.detect_url) : camera.detect_url,
-      record_url: camera.record_url ? this.credentials.decrypt(camera.record_url) : camera.record_url,
+      detect_url: camera.detect_url
+        ? this.credentials.decrypt(camera.detect_url)
+        : camera.detect_url,
+      record_url: camera.record_url
+        ? this.credentials.decrypt(camera.record_url)
+        : camera.record_url,
     };
   }
 
@@ -56,8 +72,12 @@ export class CameraService {
         name: dto.name,
         rtsp_url: this.credentials.encrypt(dto.rtsp_url),
         location: dto.location,
-        detect_url: dto.detect_url ? this.credentials.encrypt(dto.detect_url) : undefined,
-        record_url: dto.record_url ? this.credentials.encrypt(dto.record_url) : undefined,
+        detect_url: dto.detect_url
+          ? this.credentials.encrypt(dto.detect_url)
+          : undefined,
+        record_url: dto.record_url
+          ? this.credentials.encrypt(dto.record_url)
+          : undefined,
         ...(dto.sop_name !== undefined ? { sop_name: dto.sop_name } : {}),
         ...(dto.status ? { status: dto.status as any } : {}),
       } as any,
@@ -67,13 +87,76 @@ export class CameraService {
   }
 
   async update(id: string, dto: UpdateCameraDto): Promise<Camera> {
+    const current = await this.prisma.camera.findUnique({ where: { id } });
+    if (!current) throw new NotFoundException('Camera not found');
+    const next = {
+      ...current,
+      ...Object.fromEntries(
+        Object.entries(dto).filter(([, value]) => value !== undefined),
+      ),
+    };
+    if (
+      next.movement_role &&
+      next.movement_role !== 'OFF' &&
+      (!next.group_id || !next.face_enabled)
+    ) {
+      throw new BadRequestException(
+        'Room tracking requires a room (camera group) and face recognition',
+      );
+    }
+    if (
+      dto.group_id &&
+      !(await this.prisma.cameraGroup.findUnique({
+        where: { id: dto.group_id },
+      }))
+    ) {
+      throw new BadRequestException('Selected room does not exist');
+    }
+    if (next.reid_enabled && !next.reid_group?.trim())
+      throw new BadRequestException(
+        'Choose a tracking group before enabling cross-camera matching',
+      );
+    if (
+      next.attendance_role &&
+      next.attendance_role !== 'OFF' &&
+      next.face_enabled === false
+    )
+      throw new BadRequestException(
+        'Attendance cameras must have face recognition enabled',
+      );
+    const {
+      face_enabled,
+      face_det_size,
+      face_min_pixels,
+      face_match_threshold,
+      attendance_role,
+      reid_enabled,
+      reid_group,
+      count_enabled,
+    } = dto;
     const camera = await this.prisma.camera.update({
       where: { id },
       data: {
+        group_id: dto.group_id,
+        movement_role: dto.movement_role,
+        face_enabled,
+        face_det_size,
+        face_min_pixels,
+        face_match_threshold,
+        attendance_role,
+        reid_enabled,
+        reid_group,
+        count_enabled,
         ...(dto.name ? { name: dto.name } : {}),
-        ...(dto.rtsp_url ? { rtsp_url: this.credentials.encrypt(dto.rtsp_url) } : {}),
-        ...(dto.detect_url ? { detect_url: this.credentials.encrypt(dto.detect_url) } : {}),
-        ...(dto.record_url ? { record_url: this.credentials.encrypt(dto.record_url) } : {}),
+        ...(dto.rtsp_url
+          ? { rtsp_url: this.credentials.encrypt(dto.rtsp_url) }
+          : {}),
+        ...(dto.detect_url
+          ? { detect_url: this.credentials.encrypt(dto.detect_url) }
+          : {}),
+        ...(dto.record_url
+          ? { record_url: this.credentials.encrypt(dto.record_url) }
+          : {}),
         ...(dto.location !== undefined ? { location: dto.location } : {}),
         ...(dto.status ? { status: dto.status as any } : {}),
         ...(dto.sop_name !== undefined ? { sop_name: dto.sop_name } : {}),
@@ -110,7 +193,9 @@ export class CameraService {
     return cameras.map((cam) => this.decryptCamera(cam));
   }
 
-  async bulkImport(dto: BulkImportCamerasDto): Promise<{ created: number; errors: string[] }> {
+  async bulkImport(
+    dto: BulkImportCamerasDto,
+  ): Promise<{ created: number; errors: string[] }> {
     const errors: string[] = [];
     let created = 0;
 
@@ -121,14 +206,20 @@ export class CameraService {
             name: item.name,
             rtsp_url: this.credentials.encrypt(item.rtsp_url),
             location: item.location,
-            detect_url: item.detect_url ? this.credentials.encrypt(item.detect_url) : undefined,
-            record_url: item.record_url ? this.credentials.encrypt(item.record_url) : undefined,
+            detect_url: item.detect_url
+              ? this.credentials.encrypt(item.detect_url)
+              : undefined,
+            record_url: item.record_url
+              ? this.credentials.encrypt(item.record_url)
+              : undefined,
             group_id: item.group_id,
           },
         });
         created++;
       } catch (err: any) {
-        errors.push(`${item.name}: Camera could not be imported; check the stream URL and camera group.`);
+        errors.push(
+          `${item.name}: Camera could not be imported; check the stream URL and camera group.`,
+        );
       }
     }
 
@@ -150,7 +241,12 @@ export class CameraService {
   async testConnection(
     id: string,
     rtspUrl?: string,
-  ): Promise<{ ok: boolean; message: string; resolution: number[] | null; fps: number | null }> {
+  ): Promise<{
+    ok: boolean;
+    message: string;
+    resolution: number[] | null;
+    fps: number | null;
+  }> {
     // Resolve RTSP URL
     let url = rtspUrl;
     if (!url) {
@@ -162,10 +258,15 @@ export class CameraService {
     const gateway = this.gateway as any;
 
     // Check whether any AI Engine socket is actually connected
-    if (!gateway || typeof gateway.isAiEngineConnected !== 'function' || !gateway.isAiEngineConnected()) {
+    if (
+      !gateway ||
+      typeof gateway.isAiEngineConnected !== 'function' ||
+      !gateway.isAiEngineConnected()
+    ) {
       return {
         ok: false,
-        message: 'AI Engine is not connected — start the AI Engine service first.',
+        message:
+          'AI Engine is not connected — start the AI Engine service first.',
         resolution: null,
         fps: null,
       };
@@ -185,7 +286,8 @@ export class CameraService {
         gateway.streamTestBus.removeAllListeners(requestId);
         resolve({
           ok: false,
-          message: 'AI Engine did not respond within 15 seconds. The stream may be unreachable.',
+          message:
+            'AI Engine did not respond within 15 seconds. The stream may be unreachable.',
           resolution: null,
           fps: null,
         });
@@ -196,14 +298,19 @@ export class CameraService {
         clearTimeout(timeout);
         resolve({
           ok: data.ok,
-          message: data.ok ? 'Connection successful.' : 'Stream verification failed. Check the camera configuration and connectivity.',
+          message: data.ok
+            ? 'Connection successful.'
+            : 'Stream verification failed. Check the camera configuration and connectivity.',
           resolution: data.resolution ?? null,
           fps: data.fps ?? null,
         });
       });
 
       // The probe URL can contain credentials; deliver only to authenticated engines.
-      gateway.emitToAiEngines('test_stream', { request_id: requestId, rtsp_url: url });
+      gateway.emitToAiEngines('test_stream', {
+        request_id: requestId,
+        rtsp_url: url,
+      });
     });
 
     return result;

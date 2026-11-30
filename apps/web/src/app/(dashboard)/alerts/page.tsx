@@ -88,6 +88,7 @@ export default function AlertsPage() {
                     </span>
                   </div>
                   <p className="text-sm font-medium text-white">{alert.alert_type.replace(/_/g, ' ')}</p>
+                  {alert.message && <p className="text-sm text-slate-300 mt-1">{alert.message}</p>}
                   <div className="flex items-center gap-4 mt-1.5 text-[10px] text-slate-500">
                     <span className="flex items-center gap-1">
                       <Clock className="w-3 h-3" />

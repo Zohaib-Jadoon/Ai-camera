@@ -125,7 +125,7 @@ class Track:
         prev_box = self.box
         self.box = det["box"]
         self.confidence = det["confidence"]
-        self.attributes = {k: det[k] for k in ('keypoints', 'mask') if k in det}
+        self.attributes = {k: det[k] for k in ('keypoints', 'mask', 'raw_label', 'display_name', 'weapon_verified', 'verification', 'fire_verified', 'fire_verification') if k in det}
         self.disappeared = 0
         self.age += 1
         self._box_history.append(self.box)
@@ -299,7 +299,7 @@ class CentroidTracker:
                     confidence=det["confidence"],
                     box=det["box"],
                     smooth_box=det["box"],
-                    attributes={k: det[k] for k in ('keypoints', 'mask') if k in det},
+                    attributes={k: det[k] for k in ('keypoints', 'mask', 'raw_label', 'display_name', 'weapon_verified', 'verification', 'fire_verified', 'fire_verification') if k in det},
                 )
                 new_track._box_history.append(det["box"])
                 matched_track_ids.add(tid)

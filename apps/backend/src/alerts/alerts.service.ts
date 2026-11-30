@@ -1,4 +1,10 @@
-import { BadRequestException, ConflictException, Injectable, Logger, Inject } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  Logger,
+  Inject,
+} from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import { Cache } from 'cache-manager';
@@ -35,16 +41,40 @@ export class AlertsService {
     });
   }
 
+  async invalidateActiveCount() {
+    await this.cache.del(ACTIVE_COUNT_KEY);
+  }
+
   private calculateSeverity(
     objectType: string,
     ruleType?: string,
   ): AlertSeverity {
     const type = objectType.toLowerCase();
-    if ([
-      'knife', 'scissors', 'gun', 'weapon', 'handgun', 'pistol', 'rifle', 'firearm',
-      'sword', 'axe', 'bat', 'baseball bat', 'blade', 'dagger', 'machete',
-      'fire', 'flame', 'smoke', 'lighter', 'fire_detected', 'weapon_detected'
-    ].some(k => type.includes(k))) {
+    if (
+      [
+        'knife',
+        'scissors',
+        'gun',
+        'weapon',
+        'handgun',
+        'pistol',
+        'rifle',
+        'firearm',
+        'sword',
+        'axe',
+        'bat',
+        'baseball bat',
+        'blade',
+        'dagger',
+        'machete',
+        'fire',
+        'flame',
+        'smoke',
+        'lighter',
+        'fire_detected',
+        'weapon_detected',
+      ].some((k) => type.includes(k))
+    ) {
       return AlertSeverity.CRITICAL;
     }
 
@@ -63,6 +93,7 @@ export class AlertsService {
   }
 
   async create(data: {
+    message?: string;
     event_id: string;
     alert_type: string;
     camera_id?: string;
@@ -92,8 +123,7 @@ export class AlertsService {
         type.includes('SPEED_VIOLATION')
       )
         severity = AlertSeverity.HIGH;
-      else if (type.includes('UNKNOWN_FACE'))
-        severity = AlertSeverity.LOW;
+      else if (type.includes('UNKNOWN_FACE')) severity = AlertSeverity.LOW;
       else if (type.includes('CONGESTION'))
         severity = type.includes('CRITICAL')
           ? AlertSeverity.HIGH
@@ -113,7 +143,7 @@ export class AlertsService {
     const cooldownDuration = isIntrusion ? 5_000 : this.COOLDOWN_MS;
     await this.cache.set(cooldownKey, true, cooldownDuration);
 
-    let alertData: typeof data & { severity: AlertSeverity } = {
+    const alertData: typeof data & { severity: AlertSeverity } = {
       ...data,
       severity,
     };
@@ -175,8 +205,13 @@ export class AlertsService {
 
   async updateStatus(id: string, status: AlertStatusType) {
     if (status === 'RESOLVED') {
-      const existing = await this.prisma.alert.findUniqueOrThrow({ where: { id } });
-      if (existing.review_status === 'PENDING') throw new BadRequestException('Human review is required before resolution');
+      const existing = await this.prisma.alert.findUniqueOrThrow({
+        where: { id },
+      });
+      if (existing.review_status === 'PENDING')
+        throw new BadRequestException(
+          'Human review is required before resolution',
+        );
     }
     const validStatuses: AlertStatusType[] = [
       'PENDING',
@@ -208,20 +243,48 @@ export class AlertsService {
     return count;
   }
 
-  async review(id: string, verdict: 'CONFIRMED' | 'DISMISSED', note: string, reviewer: string) {
-    if (!['CONFIRMED', 'DISMISSED'].includes(verdict) || !reviewer || note.trim().length < 3) {
-      throw new BadRequestException('A reviewer, verdict and explanation are required');
+  async review(
+    id: string,
+    verdict: 'CONFIRMED' | 'DISMISSED',
+    note: string,
+    reviewer: string,
+  ) {
+    if (
+      !['CONFIRMED', 'DISMISSED'].includes(verdict) ||
+      !reviewer ||
+      note.trim().length < 3
+    ) {
+      throw new BadRequestException(
+        'A reviewer, verdict and explanation are required',
+      );
     }
-    const result = await this.prisma.alert.updateMany({ where: { id, review_status: 'PENDING' }, data: {
-      review_status: verdict, reviewed_by: reviewer, reviewed_at: new Date(), review_note: note.trim(),
-    } });
-    if (result.count !== 1) throw new ConflictException('Alert was already reviewed or does not exist');
+    const result = await this.prisma.alert.updateMany({
+      where: { id, review_status: 'PENDING' },
+      data: {
+        review_status: verdict,
+        reviewed_by: reviewer,
+        reviewed_at: new Date(),
+        review_note: note.trim(),
+      },
+    });
+    if (result.count !== 1)
+      throw new ConflictException(
+        'Alert was already reviewed or does not exist',
+      );
     const alert = await this.prisma.alert.findUniqueOrThrow({ where: { id } });
     if (verdict === 'CONFIRMED') {
-      await this.webhooksService.dispatch('alert.reviewed', {
-        id, alert_type: alert.alert_type, severity: alert.severity,
-        camera_id: alert.camera_id, review_status: verdict, reviewed_by: reviewer,
-      }).catch(() => this.logger.warn('Review saved; external delivery failed'));
+      await this.webhooksService
+        .dispatch('alert.reviewed', {
+          id,
+          alert_type: alert.alert_type,
+          severity: alert.severity,
+          camera_id: alert.camera_id,
+          review_status: verdict,
+          reviewed_by: reviewer,
+        })
+        .catch(() =>
+          this.logger.warn('Review saved; external delivery failed'),
+        );
     }
     return alert;
   }

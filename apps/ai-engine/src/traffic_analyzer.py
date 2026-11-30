@@ -115,7 +115,7 @@ class CongestionDetector:
 @dataclass
 class SpeedConfig:
     """Calibration parameters for speed estimation."""
-    pixels_per_meter: float = 30.0   # camera-specific; must be calibrated
+    pixels_per_meter: Optional[float] = None  # No physical-speed claim without calibration.
     speed_limit_kmh: float = 50.0    # threshold for over-speed alert
     min_frames: int = 5              # minimum track history before estimating
 
@@ -137,15 +137,23 @@ class SpeedEstimator:
         [{ track_id, object_type, speed_kmh, speed_mph }]
         """
         events: list[dict] = []
-        now = time.time()
+        ppm = self.config.pixels_per_meter
+        if ppm is None or not math.isfinite(ppm) or ppm <= 0:
+            self._history.clear()
+            return events
+        now = time.monotonic()
 
         for det in detections:
             tid = det.get("track_id")
+            if det.get('object_type') not in VEHICLE_CLASSES:
+                if tid is not None:
+                    self._history.pop(str(tid), None)
+                continue
             if tid is None:
                 continue
             tid = str(tid)
             box = det.get("smooth_box") or det.get("box")
-            if not box or len(box) != 4:
+            if not box or len(box) != 4 or not all(math.isfinite(v) for v in box):
                 continue
 
             cx = (box[0] + box[2]) / 2

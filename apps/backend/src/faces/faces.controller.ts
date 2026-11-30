@@ -1,7 +1,22 @@
 import {
-  Controller, Get, Post, Patch, Delete, Body, Query, Param, UseGuards,
-  DefaultValuePipe, ParseIntPipe, HttpCode, HttpStatus, BadRequestException,
-  ServiceUnavailableException, Inject, forwardRef, Logger,
+  Controller,
+  Get,
+  Post,
+  Patch,
+  Delete,
+  Body,
+  Query,
+  Param,
+  UseGuards,
+  DefaultValuePipe,
+  ParseIntPipe,
+  HttpCode,
+  HttpStatus,
+  BadRequestException,
+  ServiceUnavailableException,
+  Inject,
+  forwardRef,
+  Logger,
 } from '@nestjs/common';
 
 import { FacesService } from './faces.service';
@@ -9,8 +24,18 @@ import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { RolesGuard } from '../auth/roles.guard';
 import { Roles } from '../auth/roles.decorator';
 import { Role } from '@prisma/client';
-import { ApiTags, ApiBearerAuth, ApiOperation, ApiQuery } from '@nestjs/swagger';
-import { CreatePersonDto, UpdatePersonDto, AddEmbeddingDto } from './dto/create-person.dto';
+import {
+  ApiTags,
+  ApiBearerAuth,
+  ApiOperation,
+  ApiQuery,
+} from '@nestjs/swagger';
+import {
+  CreatePersonDto,
+  UpdatePersonDto,
+  AddEmbeddingDto,
+  FaceImageDto,
+} from './dto/create-person.dto';
 import { EventsGateway } from '../events/events.gateway';
 
 @ApiTags('faces')
@@ -22,7 +47,8 @@ export class FacesController {
 
   constructor(
     private readonly facesService: FacesService,
-    @Inject(forwardRef(() => EventsGateway)) private readonly eventsGateway: EventsGateway,
+    @Inject(forwardRef(() => EventsGateway))
+    private readonly eventsGateway: EventsGateway,
   ) {}
 
   @Get('persons')
@@ -40,42 +66,44 @@ export class FacesController {
 
   @Post('persons')
   @Roles(Role.ADMIN, Role.SECURITY_OPERATOR)
-  @ApiOperation({ summary: 'Register a new person (optionally with face photo)' })
-  async createPerson(@Body() body: CreatePersonDto & { image_b64?: string }) {
+  @ApiOperation({
+    summary: 'Register a new person (optionally with face photo)',
+  })
+  async createPerson(@Body() body: CreatePersonDto) {
     const { image_b64, ...personData } = body;
-    const person = await this.facesService.createPerson(personData);
-
     if (image_b64) {
-      try {
-        const embedding = await this.eventsGateway.extractFaceEmbedding(image_b64);
-        await this.facesService.addEmbedding(person.id, embedding);
-        await this.facesService.updatePerson(person.id, { photo_url: image_b64 });
-        const allEmbeddings = await this.facesService.getAllEmbeddings();
-        this.eventsGateway.emitToAiEngines('sync_embeddings', allEmbeddings);
-        return this.facesService.findOne(person.id);
-      } catch (err) {
-        // Person was created but face extraction failed — return person so client can retry upload
-        this.logger.warn(`Person created but face extraction failed: ${err.message}`);
-        return person;
-      }
+      const embedding = await this.extractEnrollment(image_b64);
+      const person = await this.facesService.createEnrolledPerson(
+        personData,
+        image_b64,
+        embedding,
+      );
+      return {
+        ...person,
+        enrolled: true,
+        engine_sync_pending: !(await this.syncFaces()),
+      };
     }
-
-    return person;
+    return this.facesService.createPerson(personData);
   }
 
   @Patch('persons/:id')
   @Roles(Role.ADMIN, Role.SECURITY_OPERATOR)
-  @ApiOperation({ summary: 'Update person details (name, tag, photo, alert settings)' })
-  updatePerson(@Param('id') id: string, @Body() body: UpdatePersonDto) {
-    return this.facesService.updatePerson(id, body);
+  @ApiOperation({
+    summary: 'Update person details (name, tag, photo, alert settings)',
+  })
+  async updatePerson(@Param('id') id: string, @Body() body: UpdatePersonDto) {
+    const person = await this.facesService.updatePerson(id, body);
+    return { ...person, engine_sync_pending: !(await this.syncFaces()) };
   }
 
   @Delete('persons/:id')
   @Roles(Role.ADMIN, Role.SECURITY_OPERATOR)
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({ summary: 'Delete a person and their embeddings' })
-  deletePerson(@Param('id') id: string) {
-    return this.facesService.deletePerson(id);
+  async deletePerson(@Param('id') id: string) {
+    await this.facesService.deletePerson(id);
+    await this.syncFaces();
   }
 
   @Get('embeddings')
@@ -88,45 +116,70 @@ export class FacesController {
   @Post('persons/:id/embeddings')
   @Roles(Role.ADMIN, Role.SECURITY_OPERATOR)
   @ApiOperation({ summary: 'Add face embedding to a person' })
-  addEmbedding(
+  async addEmbedding(
     @Param('id') personId: string,
     @Body() body: AddEmbeddingDto,
   ) {
-    return this.facesService.addEmbedding(personId, body.embedding_vector);
+    const saved = await this.facesService.addEmbedding(
+      personId,
+      body.embedding_vector,
+    );
+    return { ...saved, engine_sync_pending: !(await this.syncFaces()) };
   }
 
   @Post('persons/:id/upload-image')
   @Roles(Role.ADMIN, Role.SECURITY_OPERATOR)
   @ApiOperation({ summary: 'Upload face image to extract and save embedding' })
-  async uploadImage(
-    @Param('id') personId: string,
-    @Body('image_b64') imageB64: string,
-  ) {
-    if (!imageB64) {
-      throw new BadRequestException('image_b64 is required');
-    }
+  async uploadImage(@Param('id') personId: string, @Body() body: FaceImageDto) {
+    await this.facesService.findOne(personId);
+    const embedding = await this.extractEnrollment(body.image_b64);
+    const saved = await this.facesService.saveEnrollment(
+      personId,
+      embedding,
+      body.image_b64,
+    );
+    return { ...saved, engine_sync_pending: !(await this.syncFaces()) };
+  }
+
+  private async syncFaces(): Promise<boolean> {
     try {
-      const embedding = await this.eventsGateway.extractFaceEmbedding(imageB64);
-      const saved = await this.facesService.addEmbedding(personId, embedding);
-      // Persist the photo so the UI card can show a preview
-      await this.facesService.updatePerson(personId, { photo_url: imageB64 });
-      const allEmbeddings = await this.facesService.getAllEmbeddings();
-      if (this.eventsGateway.server) {
-        this.eventsGateway.emitToAiEngines('sync_embeddings', allEmbeddings);
-      }
-      return saved;
+      if (!this.eventsGateway.isAiEngineConnected()) return false;
+      this.eventsGateway.emitToAiEngines(
+        'sync_embeddings',
+        await this.facesService.getAllEmbeddings(),
+      );
+      return true;
+    } catch {
+      this.logger.warn(
+        'Enrollment saved; engine will receive templates on reconnect',
+      );
+      return false;
+    }
+  }
+
+  private async extractEnrollment(imageB64: string): Promise<number[]> {
+    try {
+      return await this.eventsGateway.extractFaceEmbedding(imageB64);
     } catch (err: any) {
       const msg: string = err?.message || 'Failed to extract face embedding';
-      if (msg.includes('not connected') || msg.includes('AI Engine')) {
-        throw new ServiceUnavailableException('AI Engine is not connected — start the AI engine and try again');
+      if (
+        msg.includes('not connected') ||
+        msg.includes('AI Engine') ||
+        msg.includes('timed out') ||
+        msg.includes('unavailable')
+      ) {
+        throw new ServiceUnavailableException(
+          'AI Engine is not connected — start the AI engine and try again',
+        );
       }
       if (msg.includes('No face detected') || msg.includes('No face')) {
-        throw new BadRequestException('No face detected in the image — use a clear front-facing photo');
+        throw new BadRequestException(
+          'No face detected in the image — use a clear front-facing photo',
+        );
       }
       throw new BadRequestException(msg);
     }
   }
-
 
   @Get('events')
   @ApiOperation({ summary: 'Get face recognition events' })

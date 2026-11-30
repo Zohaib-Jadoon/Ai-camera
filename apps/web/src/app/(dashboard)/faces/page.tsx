@@ -1,7 +1,8 @@
 'use client';
 import { runUiAction } from '@/lib/ui-action';
 
-import { useState } from 'react';
+import { useState, useRef } from 'react';
+import { prepareFaceImage } from '@/lib/face-image';
 import { Users, Search, UserPlus, Tag, Loader2, X, UploadCloud, Image as ImageIcon, Bell, BellOff, Edit2, Check } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { usePersons, useCreatePerson, useUpdatePerson, useDeletePerson, useUploadImage, Person } from '@/hooks/use-api';
@@ -36,56 +37,32 @@ export default function FacesPage() {
     alert_enabled: false,
   });
   const [photoPreview, setPhotoPreview] = useState<string | null>(null);
+  const [photoBusy, setPhotoBusy] = useState(false);
+  const photoLock = useRef(false);
+  const [createError, setCreateError] = useState('');
 
-  /** Resize + re-encode image to JPEG 80% quality, max 640px — keeps payload under 200 KB. */
-  const compressImage = (dataUrl: string): Promise<string> =>
-    new Promise((resolve) => {
-      const img = new Image();
-      img.onload = () => {
-        const MAX = 640;
-        let { width, height } = img;
-        if (width > MAX || height > MAX) {
-          if (width > height) { height = Math.round((height * MAX) / width); width = MAX; }
-          else { width = Math.round((width * MAX) / height); height = MAX; }
-        }
-        const canvas = document.createElement('canvas');
-        canvas.width = width; canvas.height = height;
-        canvas.getContext('2d')!.drawImage(img, 0, 0, width, height);
-        resolve(canvas.toDataURL('image/jpeg', 0.8));
-      };
-      img.src = dataUrl;
-    });
-
-  const handleFileUpload = (personId: string, e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileUpload = async (personId: string, e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = async (event) => {
-      const raw = event.target?.result as string;
+    e.target.value = '';
+    if (!file || photoLock.current) return;
+    photoLock.current = true; setPhotoBusy(true);
       try {
-        const compressed = await compressImage(raw);
-        await uploadImage.mutateAsync({ personId, imageB64: compressed });
-        setUploadStatus({ id: personId, ok: true, msg: 'Face enrolled ✓' });
-        setTimeout(() => setUploadStatus(null), 3000);
+        const compressed = await prepareFaceImage(file);
+        const result = await uploadImage.mutateAsync({ personId, imageB64: compressed });
+        setUploadStatus({ id: personId, ok: true, msg: result.engine_sync_pending ? 'Face saved. Engine sync pending; reconnect the AI engine.' : result.duplicate ? 'This face photo is already enrolled ✓' : 'Face enrolled ✓' });
       } catch (err: any) {
         setUploadStatus({ id: personId, ok: false, msg: err.response?.data?.message || err.message || 'Upload failed' });
-        setTimeout(() => setUploadStatus(null), 4000);
-      }
-    };
-    reader.readAsDataURL(file);
-    e.target.value = '';
+      } finally { photoLock.current = false; setPhotoBusy(false); }
   };
 
-  const handleNewPhotoSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleNewPhotoSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = async (ev) => {
-      const compressed = await compressImage(ev.target?.result as string);
-      setPendingPhoto(compressed);
-    };
-    reader.readAsDataURL(file);
     e.target.value = '';
+    if (!file || photoLock.current) return;
+    photoLock.current = true; setPhotoBusy(true); setCreateError(''); setPendingPhoto(null);
+    try { setPendingPhoto(await prepareFaceImage(file)); }
+    catch (error) { setCreateError(error instanceof Error ? error.message : 'Could not prepare photo'); }
+    finally { photoLock.current = false; setPhotoBusy(false); }
   };
 
 
@@ -116,21 +93,22 @@ export default function FacesPage() {
   };
 
   const handleCreate = async () => {
+    setCreateError('');
+    try {
     const person = await createPerson.mutateAsync({
       name: form.name,
       tag: form.tag || undefined,
       alert_message: form.alert_message || undefined,
       alert_enabled: form.alert_enabled,
+      image_b64: pendingPhoto || undefined,
     });
-    // If a photo was selected, auto-enroll the face embedding immediately
-    if (pendingPhoto && person?.id) {
-      try {
-        await uploadImage.mutateAsync({ personId: person.id, imageB64: pendingPhoto });
-      } catch (_) { /* non-fatal — user can re-upload from the card */ }
-    }
+    if (pendingPhoto) setUploadStatus({ id: person.id, ok: true, msg: person.engine_sync_pending ? 'Face saved. Engine sync pending.' : 'Face enrolled ✓' });
     setForm({ name: '', tag: '', alert_message: '', alert_enabled: false });
     setPendingPhoto(null);
     setShowAdd(false);
+    } catch (error: any) {
+      setCreateError(error.response?.data?.message?.toString() || error.message || 'Person could not be saved');
+    }
   };
 
   const tags = ['All', ...Array.from(new Set(persons.map((p: Person) => p.tag).filter(Boolean) as string[]))];
@@ -148,7 +126,7 @@ export default function FacesPage() {
           <p className="text-sm text-slate-500">Manage known persons, watchlists, and custom arrival alerts</p>
         </div>
         <button
-          onClick={() => setShowAdd(true)}
+          onClick={() => { setCreateError(''); setShowAdd(true); }}
           className="flex items-center gap-2 bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium px-4 py-2 rounded-lg transition-colors"
         >
           <UserPlus className="w-4 h-4" /> Add Person
@@ -159,7 +137,7 @@ export default function FacesPage() {
         <div className="glass-card rounded-xl border border-blue-500/20 p-6 space-y-4">
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-semibold text-white">Add New Person</h3>
-            <button onClick={() => { setShowAdd(false); setPendingPhoto(null); }} className="text-slate-500 hover:text-white">
+            <button aria-label="Close new person form" disabled={photoBusy || createPerson.isPending} onClick={() => { setShowAdd(false); setPendingPhoto(null); setCreateError(''); }} className="text-slate-500 hover:text-white disabled:opacity-50">
               <X className="w-4 h-4" />
             </button>
           </div>
@@ -170,6 +148,7 @@ export default function FacesPage() {
                 value={form.name}
                 onChange={(e) => setForm((prev) => ({ ...prev, name: e.target.value }))}
                 placeholder="Full name"
+                aria-label="Person name"
                 className="w-full bg-slate-900/60 border border-slate-700/60 rounded-lg px-3 py-2 text-sm text-white placeholder:text-slate-600 focus:outline-none focus:border-blue-500/50"
               />
             </div>
@@ -177,6 +156,7 @@ export default function FacesPage() {
               <label className="block text-xs font-medium text-slate-400 mb-1.5">Tag</label>
               <select
                 value={form.tag}
+                aria-label="Person tag"
                 onChange={(e) => setForm((prev) => ({ ...prev, tag: e.target.value }))}
                 className="w-full bg-slate-900/60 border border-slate-700/60 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-blue-500/50"
               >
@@ -202,9 +182,9 @@ export default function FacesPage() {
                 </div>
                 <div>
                   <p className="text-sm text-slate-300">{pendingPhoto ? 'Photo selected — click to change' : 'Click to upload a clear face photo'}</p>
-                  <p className="text-xs text-slate-600 mt-0.5">JPG, PNG, WEBP · max 5 MB · front-facing works best</p>
+                  <p className="text-xs text-slate-600 mt-0.5">JPG, PNG, WEBP · max 10 MB · front-facing works best</p>
                 </div>
-                <input type="file" accept="image/*" className="hidden" onChange={handleNewPhotoSelect} />
+                <input aria-label="New person face photo" type="file" accept="image/jpeg,image/png,image/webp" disabled={photoBusy || createPerson.isPending} className="hidden" onChange={handleNewPhotoSelect} />
               </label>
               {!pendingPhoto && (
                 <p className="mt-1.5 text-xs text-amber-500/80 flex items-center gap-1">
@@ -237,15 +217,18 @@ export default function FacesPage() {
               </label>
             </div>
           </div>
+          {createError && <p role="alert" className="text-sm text-red-300">{createError}</p>}
+          {photoBusy && <p role="status" className="text-sm text-blue-300">Preparing photo…</p>}
+          <p className="text-xs text-slate-400">Use one sharp, well-lit face filling much of the photo. JPEG, PNG or WebP, up to 10 MB. Up to 20 distinct photos per person; group photos and blurry faces are rejected.</p>
           <div className="flex justify-end gap-2">
-            <button onClick={() => { setShowAdd(false); setPendingPhoto(null); }} className="px-4 py-2 text-sm text-slate-400">Cancel</button>
+            <button disabled={photoBusy || createPerson.isPending} onClick={() => { setShowAdd(false); setPendingPhoto(null); setCreateError(''); }} className="px-4 py-2 text-sm text-slate-400 disabled:opacity-50">Cancel</button>
             <button
               onClick={() => runUiAction(handleCreate)}
-              disabled={createPerson.isPending || uploadImage.isPending || !form.name.trim()}
+              disabled={photoBusy || createPerson.isPending || uploadImage.isPending || !form.name.trim()}
               className="flex items-center gap-2 bg-emerald-600 hover:bg-emerald-500 disabled:bg-emerald-900 text-white text-sm px-4 py-2 rounded-lg"
             >
               {(createPerson.isPending || uploadImage.isPending) ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <UserPlus className="w-3.5 h-3.5" />}
-              {uploadImage.isPending ? 'Enrolling face…' : 'Save Person'}
+              {createPerson.isPending && pendingPhoto ? 'Checking and enrolling face…' : 'Save Person'}
             </button>
           </div>
         </div>
@@ -462,7 +445,7 @@ function PersonCard({
             : (person as any).faceEmbeddings?.length > 0
               ? `${(person as any).faceEmbeddings.length} face(s) enrolled — add more`
               : 'Upload Face Photo'}
-          <input type="file" accept="image/*" className="hidden" onChange={onUpload} />
+          <input aria-label={`Face photo for ${person.name}`} type="file" accept="image/jpeg,image/png,image/webp" disabled={isUploading} className="hidden" onChange={onUpload} />
         </label>
         {uploadStatus && (
           <p className={cn('text-[10px] text-center py-1 px-2 rounded-lg', uploadStatus.ok ? 'text-emerald-400 bg-emerald-500/10' : 'text-red-400 bg-red-500/10')}>

@@ -7,9 +7,11 @@ import numpy as np
 import logging
 import os
 import threading
+import time
 from typing import TYPE_CHECKING, Optional
 
 from .config import config
+from .face_quality import normalize, quality, match_identity
 
 if TYPE_CHECKING:
     from insightface.app import FaceAnalysis
@@ -34,7 +36,9 @@ class FaceEngine:
         self._lock = threading.RLock()
         self.last_error = "MODEL_UNAVAILABLE"
         # {person_id: (name, embedding_vector, alert_message, alert_enabled)}
-        self.known_faces: dict[str, tuple[str, np.ndarray, Optional[str], bool]] = {}
+        self.known_faces: dict[str, tuple[str, list[np.ndarray], Optional[str], bool]] = {}
+        self._confirmations = {}
+        self.model_name = os.getenv('INSIGHTFACE_MODEL', 'buffalo_l')
 
         if INSIGHTFACE_AVAILABLE:
             try:
@@ -51,15 +55,15 @@ class FaceEngine:
                 if ctx_id >= 0 and not has_cuda:
                     raise RuntimeError('GPU face recognition requested but ONNX CUDA provider is unavailable')
                 providers = [('CUDAExecutionProvider', {'device_id': ctx_id}), 'CPUExecutionProvider'] if ctx_id >= 0 else ['CPUExecutionProvider']
-                self.app = FaceAnalysis(name="buffalo_l", root=root, providers=providers,
+                self.app = FaceAnalysis(name=self.model_name, root=root, providers=providers,
                                         allowed_modules=['detection', 'recognition'])
-                self.app.prepare(ctx_id=ctx_id, det_size=(320, 320))
+                self.app.prepare(ctx_id=ctx_id, det_size=(640, 640))
                 if ctx_id >= 0 and any('CUDAExecutionProvider' not in model.session.get_providers()
                                        for model in self.app.models.values()):
                     raise RuntimeError('ONNX face model silently fell back from CUDA')
                 self._loaded = True
                 self.last_error = None
-                logger.info(f"InsightFace (buffalo_l) loaded successfully (ctx_id={ctx_id})")
+                logger.info(f"InsightFace ({self.model_name}) loaded successfully (ctx_id={ctx_id})")
             except Exception as e:
                 self.app = None
                 logger.error(f"InsightFace load failed: {e}")
@@ -67,11 +71,30 @@ class FaceEngine:
     def is_loaded(self) -> bool:
         return self._loaded
 
+    def cleanup_camera(self, camera_id):
+        """Discard confirmation history after camera removal or policy changes."""
+        with self._lock:
+            self._confirmations = {key: value for key, value in self._confirmations.items() if key[0] != camera_id}
+
+    def _set_detection_size(self, size):
+        """Support both old SCRFD input_size and newer InsightFace input_sizes APIs."""
+        detector = self.app.det_model
+        requested = (size, size)
+        fixed = getattr(detector, 'static_input_size', None)
+        if fixed is not None and tuple(fixed) != requested:
+            raise ValueError('Face detector has a fixed input shape; choose its native size')
+        detector.input_size = requested
+        if hasattr(detector, 'input_sizes'):
+            detector.input_sizes = [requested]
+
     def register_face(self, person_id: str, name: str, embedding: list[float], alert_message: Optional[str] = None, alert_enabled: bool = False):
         """Register a known face embedding."""
         with self._lock:
-            self.known_faces[person_id] = (name, np.array(embedding, dtype=np.float32), alert_message, alert_enabled)
-        logger.info(f"Registered face: {name} (id={person_id}, alert_enabled={alert_enabled})")
+            vector = normalize(embedding)
+            if vector is None:
+                return
+            examples = self.known_faces.get(person_id, (name, [], None, False))[1]
+            self.known_faces[person_id] = (name, (examples + [vector])[-20:], alert_message, alert_enabled)
 
     def load_embeddings(self, data: list):
         """Load known face embeddings from a provided list of records."""
@@ -81,6 +104,7 @@ class FaceEngine:
     def _load_embeddings(self, data: list):
         try:
             self.known_faces.clear()
+            self._confirmations.clear()
             for item in data:
                 if item.get("embedding_vector") and item.get("person_id"):
                     person = item.get("person", {})
@@ -96,7 +120,7 @@ class FaceEngine:
             logger.error(f"Failed to load face embeddings: {e}")
 
     def extract_embedding(self, frame) -> Optional[list[float]]:
-        """Extract embedding for the largest face in the frame."""
+        """Enroll exactly one clear face; never guess who a group photo belongs to."""
         with self._lock:
             return self._extract_embedding(frame)
 
@@ -104,38 +128,55 @@ class FaceEngine:
         if frame is None or not self._loaded or self.app is None:
             return None
         try:
+            self._set_detection_size(640)
             detected = self.app.get(frame)
             if not detected:
                 return None
             
-            largest_face = max(
-                detected, 
-                key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1])
-            )
-            return largest_face.normed_embedding.tolist()
+            if len(detected) != 1:
+                raise ValueError('Use a photo containing exactly one face')
+            face = detected[0]
+            ok, reason = quality(frame, face.bbox, face.det_score, 80)
+            if not ok:
+                raise ValueError(f'Enrollment rejected: {reason}. Use a sharp, closer, front-facing photo')
+            return face.normed_embedding.tolist()
+        except ValueError:
+            raise
         except Exception as e:
             logger.error(f"Failed to extract embedding: {e}")
             return None
 
-    def process(self, frame) -> list[dict]:
+    def process(self, frame, camera_id='', policy=None) -> list[dict]:
         """Detect and recognize faces in a video frame."""
         if frame is None:
             return []
 
         with self._lock:
             if self._loaded and self.app is not None:
-                return self._real_process(frame)
+                return self._real_process(frame, camera_id, policy or {})
             return []
 
-    def _real_process(self, frame) -> list[dict]:
+    def _real_process(self, frame, camera_id='', policy=None) -> list[dict]:
         assert self.app is not None
         faces = []
         try:
+            policy = policy or {}
+            size = int(policy.get('face_det_size', 640))
+            size = size if size in (320, 640, 960, 1280) else 640
+            self._set_detection_size(size)
             detected = self.app.get(frame)
+            now = time.monotonic()
+            self._confirmations = {key: value for key, value in self._confirmations.items() if now - value < 10}
+            present = set()
             self.last_error = None
             for face in detected:
                 embedding = face.normed_embedding
-                person_id, person_name, score, alert_message, alert_enabled = self._match(embedding)
+                ok, reason = quality(frame, face.bbox, face.det_score, int(policy.get('face_min_pixels', 64)))
+                person_id, person_name, score, alert_message, alert_enabled = self._match(embedding, float(policy.get('face_match_threshold', self.SIMILARITY_THRESHOLD))) if ok else (None, None, 0.0, None, False)
+                key = (camera_id, person_id)
+                confirmed = person_id is not None and key in self._confirmations
+                if person_id:
+                    present.add(key)
                 faces.append({
                     "is_known": person_id is not None,
                     "person_id": person_id,
@@ -144,31 +185,31 @@ class FaceEngine:
                     "bbox": face.bbox.astype(int).tolist(),
                     "alert_message": alert_message,
                     "alert_enabled": alert_enabled,
+                    "quality_ok": ok,
+                    "quality_reason": reason,
+                    "confirmed": confirmed,
                 })
+            # A named identity cannot occupy two faces in the same camera frame.
+            ids = [result['person_id'] for result in faces if result['person_id']]
+            duplicates = {pid for pid in ids if ids.count(pid) > 1}
+            for result in faces:
+                if result['person_id'] in duplicates:
+                    present.discard((camera_id, result['person_id']))
+                    result.update(person_id=None, person_name=None, is_known=False,
+                                  confirmed=False, alert_enabled=False, quality_reason='DUPLICATE_IDENTITY')
+            # Two separate processed frames, not two faces in a single group image.
+            self._confirmations = {key: value for key, value in self._confirmations.items() if key[0] != camera_id}
+            self._confirmations.update({key: now for key in present})
         except Exception as e:
             self.last_error = "INFERENCE_FAILED"
             logger.error(f"Face processing error: {e}")
             return []
         return faces
 
-    def _match(self, embedding: np.ndarray) -> tuple[Optional[str], Optional[str], float, Optional[str], bool]:
+    def _match(self, embedding: np.ndarray, threshold=None) -> tuple[Optional[str], Optional[str], float, Optional[str], bool]:
         """Cosine similarity match against known faces."""
-        best_id, best_name, best_score = None, None, 0.0
-        best_alert_message, best_alert_enabled = None, False
-
-        for pid, (name, known_emb, alert_msg, alert_en) in self.known_faces.items():
-            norm_a = np.linalg.norm(embedding)
-            norm_b = np.linalg.norm(known_emb)
-            if norm_a == 0 or norm_b == 0:
-                continue
-            score = float(np.dot(embedding, known_emb) / (norm_a * norm_b))
-            if score > best_score:
-                best_score = score
-                best_id = pid
-                best_name = name
-                best_alert_message = alert_msg
-                best_alert_enabled = alert_en
-
-        if best_score >= self.SIMILARITY_THRESHOLD:
-            return best_id, best_name, best_score, best_alert_message, best_alert_enabled
-        return None, None, best_score, None, False
+        person_id, score = match_identity(embedding, self.known_faces, threshold if threshold is not None else self.SIMILARITY_THRESHOLD)
+        if person_id is None:
+            return None, None, score, None, False
+        name, _, message, enabled = self.known_faces[person_id]
+        return person_id, name, score, message, enabled

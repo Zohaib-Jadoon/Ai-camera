@@ -13,10 +13,14 @@ import {
 import { getSocket } from '@/lib/socket';
 import { useRouter } from 'next/navigation';
 import { useQueryClient } from '@tanstack/react-query';
+import { isWeaponType, corroboratedWeapon } from '@/lib/weapon-alert';
+import { isFireType, corroboratedFire } from '@/lib/fire-alert';
+import { alertCooldownMs, prioritizeAlerts, threatDedupeKey } from '@/lib/alert-priority';
 
 export type ToastSeverity = 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW';
 
 export interface AlertToast {
+  dedupeKey?: string;
   id: string;
   title: string;
   message: string;
@@ -105,10 +109,13 @@ export default function NotificationToastManager() {
   const qc = useQueryClient();
 
   const addToast = useCallback((toast: Omit<AlertToast, 'id' | 'timestamp'>) => {
-    // Deduplication check — 15s standard, 60s for unknown faces to prevent toast spamming
-    const key = `${toast.cameraId || 'global'}-${toast.objectType || toast.title}`;
+    // Verified urgent notices refresh promptly; routine notices stay debounced.
+    const key = toast.dedupeKey ?? `${toast.cameraId || 'global'}-${toast.objectType || toast.title}`;
     const now = Date.now();
-    const cooldownMs = (toast.objectType?.includes('UNKNOWN_FACE')) ? 60000 : 15000;
+    for (const [oldKey, time] of Object.entries(lastAlertTimes.current)) {
+      if (now - time > 60000) delete lastAlertTimes.current[oldKey];
+    }
+    const cooldownMs = alertCooldownMs(toast.severity, toast.objectType);
     if (lastAlertTimes.current[key] && now - lastAlertTimes.current[key] < cooldownMs) {
       return; // Skip duplicate toast during cooldown
     }
@@ -116,12 +123,9 @@ export default function NotificationToastManager() {
 
     const id = `toast-${now}-${Math.random().toString(36).slice(2, 7)}`;
     const timestamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-    const newToast: AlertToast = { ...toast, id, timestamp };
+    const newToast: AlertToast = { ...toast, dedupeKey: key, id, timestamp };
 
-    setToasts((prev) => {
-      const filtered = prev.slice(-2); // Max 3 toasts at once
-      return [...filtered, newToast];
-    });
+    setToasts((prev) => prioritizeAlerts(prev, newToast));
 
     playAlertSound(newToast.severity);
 
@@ -149,10 +153,12 @@ export default function NotificationToastManager() {
 
     const onAlert = (payload: any) => {
       const objType = (payload.object_type || payload.alert_type || '').toUpperCase();
+      if (isWeaponType(objType) && !corroboratedWeapon(payload)) return;
+      if ((isFireType(objType) || isFireType(payload.alert_type)) && !corroboratedFire(payload)) return;
 
       // Filter out generic routine object detections (person, car, truck) from triggering floating popups.
       // Floating popups are reserved ONLY for genuine alerts & face recognition matches.
-      const isRoutine = ['PERSON', 'CAR', 'TRUCK', 'BUS', 'MOTORCYCLE', 'BICYCLE', 'DOG', 'CAT'].includes(objType)
+      const isRoutine = ['PERSON', 'HAND', 'CAR', 'TRUCK', 'BUS', 'MOTORCYCLE', 'BICYCLE', 'DOG', 'CAT'].includes(objType)
         && !payload.alert_type?.includes('INTRUSION')
         && !payload.alert_type?.includes('WEAPON');
 
@@ -166,7 +172,13 @@ export default function NotificationToastManager() {
       let title = 'Security Alert';
       let msg = `Triggered on camera ${payload.camera_id?.slice(0, 8) || 'System'}`;
 
-      if (objType.includes('INTRUSION') || objType.includes('WEAPON') || objType.includes('KNIFE') || objType.includes('GUN') || objType.includes('FIRE') || objType.includes('FIGHT') || objType.includes('FALL')) {
+      if (isWeaponType(objType)) {
+        severity = 'CRITICAL'; title = 'Possible weapon — review required';
+        msg = payload.message || 'Repeated-frame and crop checks passed. Confirm against live video.';
+      } else if (isFireType(objType) || isFireType(payload.alert_type)) {
+        severity = 'CRITICAL'; title = 'Possible fire / smoke — review required';
+        msg = payload.message || 'Model, crop and temporal checks passed. Check the live video promptly.';
+      } else if (objType.includes('INTRUSION') || objType.includes('FIGHT') || objType.includes('FALL')) {
         severity = 'CRITICAL';
         title = `CRITICAL: ${objType.replace(/_/g, ' ')}`;
         msg = `Unpermitted security breach detected`;
@@ -188,6 +200,7 @@ export default function NotificationToastManager() {
       }
 
       addToast({
+        dedupeKey: threatDedupeKey(payload.camera_id, objType, payload.threat_family),
         title,
         message: msg,
         severity,
@@ -202,21 +215,26 @@ export default function NotificationToastManager() {
     };
 
     const onPersonAlert = (payload: any) => {
+      void qc.invalidateQueries({ queryKey: ['alerts'] });
+      void qc.invalidateQueries({ queryKey: ['people-operations'] });
       addToast({
-        title: `Recognized: ${payload.person_name || 'Registered Subject'}`,
+        dedupeKey: payload.alert_id || `person-${payload.person_id}-${payload.camera_id}-${payload.alert_type || 'recognized'}`,
+        title: payload.alert_type?.startsWith('ROOM_') ? `${payload.alert_type.replace(/_/g, ' ')}: ${payload.person_name}` : `Recognized: ${payload.person_name || 'Registered Subject'}`,
         message: payload.message || `Subject detected on camera feed`,
         severity: 'LOW',
         cameraId: payload.camera_id,
-        objectType: 'KNOWN_FACE',
+        objectType: payload.alert_type || 'KNOWN_FACE',
         confidence: payload.confidence,
       });
     };
 
     socket.on('alert', onAlert);
+    socket.on('threat_alert', onAlert);
     socket.on('person_alert', onPersonAlert);
 
     return () => {
       socket.off('alert', onAlert);
+      socket.off('threat_alert', onAlert);
       socket.off('person_alert', onPersonAlert);
     };
   }, [addToast, qc]);

@@ -1,267 +1,191 @@
-"""
-Cross-Camera Re-Identification (ReID) Engine.
-
-Uses appearance embeddings extracted from person crops to match individuals
-across different camera feeds. When a person appears on Camera A and later
-on Camera B, this engine correlates them as the same individual.
-
-Embedding approach:
-  - Primary: torchvision ResNet-18 pretrained on ImageNet (lightweight, fast).
-  - Fallback: average color histogram (if torch is unavailable).
-
-The engine maintains a gallery of recent person embeddings and performs
-cosine-similarity matching to find cross-camera correspondences.
+"""Scoped cross-camera candidates from a local, licensed person-ReID ONNX export.
+Input: RGB ImageNet-normalized NCHW [1,3,256,128]. Output: embedding [1,D].
+No ImageNet classifier or histogram fallback is used for identity association.
 """
 import logging
+import os
 import time
+import uuid
 from dataclasses import dataclass, field
-from typing import Optional, Any
-
+from pathlib import Path
+import cv2
 import numpy as np
+from .face_quality import normalize
 
 logger = logging.getLogger(__name__)
-
-# Attempt torch for embeddings
-try:
-    import torch
-    import torchvision.transforms as T
-    from torchvision import models
-    TORCH_AVAILABLE = True
-except ImportError:
-    TORCH_AVAILABLE = False
-    logger.warning("PyTorch not available — ReID using histogram fallback")
 
 
 @dataclass
 class ReIDConfig:
-    """Configuration for cross-camera re-identification."""
-    # Cosine similarity threshold for positive match
-    match_threshold: float = 0.70
-    # Maximum gallery size (oldest entries evicted on overflow)
+    """Conservative initial values; calibrate using site positive/negative pairs."""
+    match_threshold: float = 0.80
+    ambiguity_margin: float = 0.08
     max_gallery_size: int = 500
-    # How long to keep a gallery entry (seconds)
-    gallery_ttl_sec: float = 300.0  # 5 minutes
-    # Minimum person crop size (pixels) to attempt embedding
+    gallery_ttl_sec: float = 300.0
     min_crop_size: int = 40
-    # Process every Nth frame (ReID is CPU-heavy)
-    frame_skip: int = 5
+    frame_skip: int = 1
+    min_travel_sec: float = 2.0
 
 
 @dataclass
 class GalleryEntry:
-    """A single person appearance in the ReID gallery."""
+    """Latest appearance and bounded pseudonymous journey."""
     global_id: str
     camera_id: str
     track_id: str
     embedding: np.ndarray
     timestamp: float
-    # Timeline of sightings: [(camera_id, timestamp)]
+    group: str = ''
     sightings: list[tuple[str, float]] = field(default_factory=list)
 
 
 class ReIDEngine:
-    """Cross-camera person re-identification engine."""
-
-    def __init__(self, config: Optional[ReIDConfig] = None):
+    """Appearance association only; never supplies an enrolled person's identity."""
+    def __init__(self, config=None):
         self.config = config or ReIDConfig()
-        self._model: Any = None
-        self._transform: Any = None
+        self._gallery = []
+        self._track_map = {}
+        self._frame_counter = {}
+        self._session = None
         self._loaded = False
-        self._frame_counter = 0
-        self._gallery: list[GalleryEntry] = []
-        self._next_global_id = 1
-        # track_id@camera_id → global_id mapping (avoids re-matching same track)
-        self._track_map: dict[str, str] = {}
-
-        if TORCH_AVAILABLE:
+        self.last_error = 'REID_MODEL_NOT_CONFIGURED'
+        self.model_name = 'unconfigured'
+        self._policies = {}
+        path = os.getenv('REID_ONNX_MODEL', '')
+        if path:
             try:
-                logger.info("Loading ReID feature extractor (ResNet-18)...")
-                self._model = models.resnet18(weights=models.ResNet18_Weights.DEFAULT)
-                # Remove classification head, keep feature extractor
-                self._model = torch.nn.Sequential(*list(self._model.children())[:-1])
-                self._model.eval()
-                self._transform = T.Compose([
-                    T.ToPILImage(),
-                    T.Resize((128, 64)),
-                    T.ToTensor(),
-                    T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
-                ])
+                import hashlib
+                import onnxruntime as ort
+                if not Path(path).is_file():
+                    raise ValueError('REID_ONNX_MODEL is not a local file')
+                requested = os.getenv('REID_DEVICE', 'auto')
+                gpu = requested != 'cpu' and 'CUDAExecutionProvider' in ort.get_available_providers()
+                if requested not in ('auto', 'cpu', 'cuda'):
+                    raise ValueError('REID_DEVICE must be auto, cpu or cuda')
+                if requested == 'cuda' and not gpu:
+                    raise ValueError('ReID CUDA provider unavailable')
+                if gpu and hasattr(ort, 'preload_dlls'):
+                    ort.preload_dlls()
+                providers = ['CUDAExecutionProvider', 'CPUExecutionProvider'] if gpu else ['CPUExecutionProvider']
+                self._session = ort.InferenceSession(path, providers=providers)
+                if gpu and 'CUDAExecutionProvider' not in self._session.get_providers():
+                    raise ValueError('ReID CUDA initialization fell back to CPU')
+                inputs = self._session.get_inputs()
+                if len(inputs) != 1 or inputs[0].type != 'tensor(float)' or len(inputs[0].shape) != 4:
+                    raise ValueError('Expected one float32 NCHW input')
+                for actual, expected in zip(inputs[0].shape, [1, 3, 256, 128]):
+                    if isinstance(actual, int) and actual != expected:
+                        raise ValueError('Expected input shape [1,3,256,128]')
+                self._input = inputs[0].name
+                output = self._session.run(None, {self._input: np.zeros((1, 3, 256, 128), np.float32)})[0]
+                if output.ndim != 2 or output.shape[0] != 1 or not 128 <= output.shape[1] <= 4096:
+                    raise ValueError('Expected a [1,D] ReID embedding')
+                with open(path, 'rb') as model_file:
+                    digest = hashlib.file_digest(model_file, 'sha256').hexdigest()[:16]
+                self.model_name = f'{Path(path).stem}:{digest}'
                 self._loaded = True
-                logger.info("ReID feature extractor loaded")
-            except Exception as e:
-                logger.error(f"ReID model load failed: {e}")
+                self.last_error = None
+                logger.info('ReID model loaded: %s providers=%s', self.model_name, self._session.get_providers())
+            except Exception as exc:
+                self._session = None
+                self.last_error = 'REID_MODEL_LOAD_FAILED'
+                logger.error('ReID disabled: %s', exc)
 
-    def is_loaded(self) -> bool:
+    def is_loaded(self):
+        """Report absence explicitly instead of producing heuristic identity claims."""
         return self._loaded
 
-    def _extract_embedding(self, crop: np.ndarray) -> Optional[np.ndarray]:
-        """Extract a feature embedding from a person crop."""
-        if self._loaded and self._model is not None and self._transform is not None:
-            try:
-                import cv2
-                # Ensure RGB
-                if len(crop.shape) == 2:
-                    crop = cv2.cvtColor(crop, cv2.COLOR_GRAY2RGB)
-                elif crop.shape[2] == 4:
-                    crop = cv2.cvtColor(crop, cv2.COLOR_BGRA2RGB)
-                else:
-                    crop = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+    def configure(self, cameras):
+        """Clear identities when camera scope changes, including removed cameras."""
+        policies = {c['id']: (bool(c.get('reid_enabled', False)), c.get('reid_group', '').strip()) for c in cameras}
+        if policies != self._policies:
+            self._gallery.clear()
+            self._track_map.clear()
+            self._frame_counter.clear()
+            self._policies = policies
 
-                transformed = self._transform(crop)
-                tensor = torch.as_tensor(transformed).unsqueeze(0)
-                with torch.no_grad():
-                    feat = self._model(tensor)
-                embedding = feat.squeeze().numpy()
-                # L2 normalize
-                norm = np.linalg.norm(embedding)
-                if norm > 0:
-                    embedding = embedding / norm
-                return embedding
-            except Exception as e:
-                logger.debug(f"Embedding extraction failed: {e}")
-                return None
-        else:
-            # Histogram fallback
-            return self._histogram_embedding(crop)
-
-    def _histogram_embedding(self, crop: np.ndarray) -> Optional[np.ndarray]:
-        """Fallback: compute a color histogram embedding."""
+    def _extract_embedding(self, crop):
+        if not self._loaded or self._session is None:
+            return None
+        rgb = cv2.cvtColor(cv2.resize(crop, (128, 256)), cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+        rgb = (rgb - np.array([.485, .456, .406], np.float32)) / np.array([.229, .224, .225], np.float32)
+        tensor = np.ascontiguousarray(rgb.transpose(2, 0, 1)[None])
         try:
-            import cv2
-            hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-            hist = cv2.calcHist([hsv], [0, 1], None, [32, 32], [0, 180, 0, 256])
-            hist = hist.flatten().astype(np.float32)
-            norm = np.linalg.norm(hist)
-            if norm > 0:
-                hist = hist / norm
-            return hist
+            output = self._session.run(None, {self._input: tensor})[0]
+            return normalize(output[0])
         except Exception:
+            self.last_error = 'REID_INFERENCE_FAILED'
             return None
 
-    def _cosine_similarity(self, a: np.ndarray, b: np.ndarray) -> float:
-        return float(np.dot(a, b))
-
-    def _evict_stale(self) -> None:
-        """Remove gallery entries older than TTL."""
+    def _evict_stale(self):
         now = time.time()
-        self._gallery = [
-            e for e in self._gallery
-            if (now - e.timestamp) < self.config.gallery_ttl_sec
-        ]
-        # Also enforce max size
-        if len(self._gallery) > self.config.max_gallery_size:
-            self._gallery = self._gallery[-self.config.max_gallery_size:]
+        self._gallery = [e for e in self._gallery if now - e.timestamp < self.config.gallery_ttl_sec][-self.config.max_gallery_size:]
+        retained = {e.global_id for e in self._gallery}
+        self._track_map = {key: value for key, value in self._track_map.items() if value in retained}
 
-    def process(
-        self,
-        detections: list[dict],
-        frame: np.ndarray,
-        camera_id: str,
-    ) -> list[dict]:
-        """
-        Process person detections for cross-camera matching.
-        Returns: [{ track_id, global_id, matched_camera, matched_track, similarity }]
-        """
-        self._frame_counter += 1
-        if self._frame_counter % self.config.frame_skip != 0:
+    def process(self, detections, frame, camera_id):
+        """Associate selected cameras within one group and plausible travel time."""
+        enabled, group = self._policies.get(camera_id, (False, ''))
+        if not enabled or not group or not self._loaded:
             return []
-
+        self._frame_counter[camera_id] = self._frame_counter.get(camera_id, 0) + 1
+        if self._frame_counter[camera_id] % self.config.frame_skip:
+            return []
         self._evict_stale()
-        events: list[dict] = []
         now = time.time()
-        fh, fw = frame.shape[:2]
-
+        h, w = frame.shape[:2]
+        events = []
+        active = {str(d['track_id']) for d in detections if d.get('object_type') == 'person' and d.get('track_id') is not None}
+        claimed = {value for key, value in self._track_map.items() if key[1] == camera_id and key[0] in active}
         for det in detections:
-            if det.get("object_type") != "person":
+            if det.get('object_type') != 'person' or det.get('track_id') is None:
                 continue
-            tid = str(det.get("track_id", ""))
-            if not tid:
+            tid = str(det['track_id'])
+            box = det.get('smooth_box') or det.get('box')
+            if box is None or len(box) != 4:
                 continue
-
-            box = det.get("smooth_box") or det.get("box")
-            if not box or len(box) != 4:
+            x1, y1, x2, y2 = map(int, box)
+            x1, y1, x2, y2 = max(0, x1), max(0, y1), min(w, x2), min(h, y2)
+            if min(x2 - x1, y2 - y1) < self.config.min_crop_size:
                 continue
-
-            x1, y1, x2, y2 = [max(0, int(v)) for v in box]
-            x2 = min(fw, x2)
-            y2 = min(fh, y2)
-            if (x2 - x1) < self.config.min_crop_size or (y2 - y1) < self.config.min_crop_size:
-                continue
-
-            crop = frame[y1:y2, x1:x2]
-            embedding = self._extract_embedding(crop)
+            embedding = self._extract_embedding(frame[y1:y2, x1:x2])
             if embedding is None:
                 continue
-
-            track_key = f"{tid}@{camera_id}"
-
-            # Check if this track already has a global_id
-            if track_key in self._track_map:
-                global_id = self._track_map[track_key]
-                # Update the gallery entry timestamp
-                for entry in self._gallery:
-                    if entry.global_id == global_id:
-                        entry.timestamp = now
-                        entry.embedding = embedding  # refresh appearance
-                        break
+            key = (tid, camera_id)
+            gid = self._track_map.get(key)
+            existing = next((e for e in self._gallery if e.global_id == gid), None)
+            if existing and existing.camera_id == camera_id:
+                existing.timestamp, existing.embedding = now, embedding
                 continue
-
-            # Search gallery for match (exclude same camera)
-            best_match: Optional[GalleryEntry] = None
-            best_sim = 0.0
-
-            for entry in self._gallery:
-                if entry.camera_id == camera_id:
-                    continue  # skip same-camera matches
-                sim = self._cosine_similarity(embedding, entry.embedding)
-                if sim > best_sim and sim >= self.config.match_threshold:
-                    best_sim = sim
-                    best_match = entry
-
-            if best_match is not None:
-                # Cross-camera match found!
-                global_id = best_match.global_id
-                self._track_map[track_key] = global_id
-                best_match.sightings.append((camera_id, now))
-                events.append({
-                    "track_id": tid,
-                    "global_id": global_id,
-                    "matched_camera": best_match.camera_id,
-                    "matched_track": best_match.track_id,
-                    "similarity": round(best_sim, 3),
-                    "camera_id": camera_id,
-                    "object_type": "CROSS_CAMERA_MATCH",
-                    "sighting_count": len(best_match.sightings),
-                })
-                logger.info(
-                    "ReID match: track %s@%s ↔ global %s (from %s) sim=%.2f",
-                    tid, camera_id, global_id, best_match.camera_id, best_sim,
-                )
+            self._track_map.pop(key, None)
+            scores = [(float(np.dot(embedding, e.embedding)), e) for e in self._gallery
+                      if e.group == group and e.camera_id != camera_id
+                      and now - e.timestamp >= self.config.min_travel_sec and e.embedding.shape == embedding.shape]
+            scores.sort(key=lambda pair: pair[0], reverse=True)
+            best = scores[0] if scores else None
+            runner_up = scores[1][0] if len(scores) > 1 else -1
+            if best and best[1].global_id not in claimed and best[0] >= self.config.match_threshold and best[0] - runner_up >= self.config.ambiguity_margin:
+                similarity, entry = best
+                events.append({'track_id': tid, 'global_id': entry.global_id, 'matched_camera': entry.camera_id,
+                               'matched_track': entry.track_id, 'similarity': round(min(1.0, similarity), 3),
+                               'camera_id': camera_id, 'object_type': 'CROSS_CAMERA_MATCH', 'status': 'CANDIDATE',
+                               'model': self.model_name, 'sighting_count': len(entry.sightings) + 1})
+                self._track_map = {k: v for k, v in self._track_map.items() if v != entry.global_id}
+                entry.camera_id, entry.track_id, entry.timestamp, entry.embedding = camera_id, tid, now, embedding
+                entry.sightings = (entry.sightings + [(camera_id, now)])[-100:]
             else:
-                # New person — add to gallery
-                global_id = f"person-{self._next_global_id}"
-                self._next_global_id += 1
-                self._track_map[track_key] = global_id
-                self._gallery.append(GalleryEntry(
-                    global_id=global_id,
-                    camera_id=camera_id,
-                    track_id=tid,
-                    embedding=embedding,
-                    timestamp=now,
-                    sightings=[(camera_id, now)],
-                ))
-
+                entry = GalleryEntry(str(uuid.uuid4()), camera_id, tid, embedding, now, group, [(camera_id, now)])
+                self._gallery.append(entry)
+            self._track_map[key] = entry.global_id
+            claimed.add(entry.global_id)
+        self._evict_stale()
         return events
 
-    def get_timeline(self, global_id: str) -> list[tuple[str, float]]:
-        """Return the sighting timeline for a global person ID."""
-        for entry in self._gallery:
-            if entry.global_id == global_id:
-                return entry.sightings
-        return []
+    def get_timeline(self, global_id):
+        """Return the bounded in-memory journey; backend persists candidate handoffs."""
+        return next((e.sightings for e in self._gallery if e.global_id == global_id), [])
 
-    def cleanup(self, active_ids: set[str], camera_id: str) -> None:
-        """Remove track mappings for tracks no longer active on a camera."""
-        stale = [k for k in self._track_map if k.endswith(f"@{camera_id}") and k.split("@")[0] not in active_ids]
-        for k in stale:
-            del self._track_map[k]
+    def cleanup(self, active_ids, camera_id):
+        """Expire local tracker IDs while retaining the cross-camera gallery."""
+        active = {str(t) for t in active_ids}
+        self._track_map = {k: v for k, v in self._track_map.items() if k[1] != camera_id or k[0] in active}

@@ -1,5 +1,11 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  NotFoundException,
+  BadRequestException,
+} from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { UpdatePersonDto } from './dto/create-person.dto';
 
 @Injectable()
 export class FacesService {
@@ -22,22 +28,93 @@ export class FacesService {
   async findOne(id: string) {
     const person = await this.prisma.person.findUnique({
       where: { id },
-      include: { _count: { select: { faceEvents: true, faceEmbeddings: true } } },
+      include: {
+        _count: { select: { faceEvents: true, faceEmbeddings: true } },
+      },
     });
     if (!person) throw new NotFoundException(`Person ${id} not found`);
     return person;
   }
 
-  async createPerson(data: { name: string; tag?: string; photo_url?: string; alert_message?: string; alert_enabled?: boolean }) {
+  async createPerson(data: {
+    name: string;
+    tag?: string;
+    photo_url?: string;
+    alert_message?: string;
+    alert_enabled?: boolean;
+  }) {
     const person = await this.prisma.person.create({ data });
     this.logger.log(`Person created: ${data.name} (${person.id})`);
     return person;
   }
 
-  async updatePerson(id: string, data: Partial<{ name: string; tag?: string; photo_url?: string; alert_message?: string; alert_enabled?: boolean }>) {
+  async updatePerson(id: string, data: UpdatePersonDto) {
     const person = await this.prisma.person.findUnique({ where: { id } });
     if (!person) throw new NotFoundException(`Person ${id} not found`);
-    return this.prisma.person.update({ where: { id }, data });
+    // ValidationPipe can instantiate optional DTO fields as own undefined properties.
+    // Omitted fields must not erase persisted values during cross-field validation.
+    const changes = Object.fromEntries(
+      Object.entries(data).filter(([, value]) => value !== undefined),
+    );
+    const next = { ...person, ...changes };
+    const roomPreferencesChanged = [
+      'room_entry_alerts',
+      'room_exit_alerts',
+      'room_camera_ids',
+      'room_cooldown_sec',
+    ].some((key) => data[key] !== undefined);
+    if (
+      roomPreferencesChanged &&
+      (next.room_entry_alerts || next.room_exit_alerts)
+    ) {
+      if (!next.room_camera_ids?.length)
+        throw new BadRequestException(
+          'Select at least one room camera for this person',
+        );
+      const cameras = await this.prisma.camera.count({
+        where: {
+          id: { in: next.room_camera_ids },
+          face_enabled: true,
+          movement_role: { in: ['INSIDE', 'ENTRY', 'EXIT'] },
+          group_id: { not: null },
+        },
+      });
+      if (cameras !== next.room_camera_ids.length)
+        throw new BadRequestException(
+          'Every selected camera needs face recognition and a configured room tracking role',
+        );
+      if (
+        !(await this.prisma.faceEmbedding.count({ where: { person_id: id } }))
+      )
+        throw new BadRequestException(
+          'Enroll a clear face photo before enabling room alerts',
+        );
+    }
+    if (
+      (data.shift_start_minute !== undefined ||
+        data.shift_end_minute !== undefined ||
+        data.attendance_enabled === true) &&
+      next.shift_start_minute === next.shift_end_minute
+    )
+      throw new BadRequestException('Shift start and end must differ');
+    if (
+      data.attendance_enabled === true &&
+      (await this.prisma.faceEmbedding.count({ where: { person_id: id } })) ===
+        0
+    ) {
+      throw new BadRequestException(
+        'Enroll at least one clear face photo before enabling attendance',
+      );
+    }
+    if (!roomPreferencesChanged)
+      return this.prisma.person.update({ where: { id }, data });
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`room:${id}`}))`;
+      const updated = await tx.person.update({ where: { id }, data });
+      // Preference changes establish a new baseline, never fabricate a departure.
+      await tx.personRoomState.deleteMany({ where: { person_id: id } });
+      return updated;
+    });
   }
 
   async deletePerson(id: string) {
@@ -50,11 +127,92 @@ export class FacesService {
   }
 
   async addEmbedding(personId: string, embeddingVector: number[]) {
-    const person = await this.prisma.person.findUnique({ where: { id: personId } });
-    if (!person) throw new NotFoundException(`Person ${personId} not found`);
+    return this.saveEnrollment(personId, embeddingVector);
+  }
 
-    return this.prisma.faceEmbedding.create({
-      data: { person_id: personId, embedding_vector: embeddingVector },
+  private normalizedEmbedding(vector: number[]) {
+    if (
+      !Array.isArray(vector) ||
+      vector.length !== 512 ||
+      vector.some((v) => !Number.isFinite(v))
+    ) {
+      throw new BadRequestException(
+        'Face model must return a valid 512-dimensional ArcFace embedding',
+      );
+    }
+    const norm = Math.hypot(...vector);
+    if (!Number.isFinite(norm) || norm < 1e-8)
+      throw new BadRequestException(
+        'Face embedding is empty; use another photo',
+      );
+    return vector.map((value) => value / norm);
+  }
+
+  async createEnrolledPerson(
+    data: {
+      name: string;
+      tag?: string;
+      alert_message?: string;
+      alert_enabled?: boolean;
+    },
+    image: string,
+    embedding: number[],
+  ) {
+    const vector = this.normalizedEmbedding(embedding);
+    return this.prisma.person.create({
+      data: {
+        ...data,
+        photo_url: image,
+        faceEmbeddings: { create: { embedding_vector: vector } },
+      },
+      include: {
+        faceEmbeddings: { select: { id: true } },
+        _count: { select: { faceEmbeddings: true } },
+      },
+    });
+  }
+
+  /** Photo and template commit together. Repeated uploads do not accumulate duplicate templates. */
+  async saveEnrollment(personId: string, embedding: number[], image?: string) {
+    const vector = this.normalizedEmbedding(embedding);
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`face:${personId}`}))`;
+      if (!(await tx.person.findUnique({ where: { id: personId } })))
+        throw new NotFoundException('Person no longer exists');
+      const examples = await tx.faceEmbedding.findMany({
+        where: { person_id: personId },
+      });
+      const duplicate = examples.find((row) => {
+        const norm = Math.hypot(...row.embedding_vector);
+        return (
+          row.embedding_vector.length === vector.length &&
+          norm > 0 &&
+          row.embedding_vector.reduce(
+            (score, v, i) => score + (v / norm) * vector[i],
+            0,
+          ) > 0.9999
+        );
+      });
+      if (!duplicate && examples.length >= 20)
+        throw new BadRequestException(
+          'Maximum 20 enrollment photos per person',
+        );
+      const saved =
+        duplicate ??
+        (await tx.faceEmbedding.create({
+          data: { person_id: personId, embedding_vector: vector },
+        }));
+      if (image)
+        await tx.person.update({
+          where: { id: personId },
+          data: { photo_url: image },
+        });
+      return {
+        id: saved.id,
+        person_id: personId,
+        enrolled: true,
+        duplicate: !!duplicate,
+      };
     });
   }
 
@@ -79,7 +237,14 @@ export class FacesService {
     return this.prisma.faceEvent.findMany({
       where,
       include: {
-        person: { select: { name: true, tag: true, photo_url: true, alert_message: true } },
+        person: {
+          select: {
+            name: true,
+            tag: true,
+            photo_url: true,
+            alert_message: true,
+          },
+        },
         camera: { select: { name: true, location: true } },
       },
       orderBy: { timestamp: 'desc' },

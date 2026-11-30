@@ -1,5 +1,7 @@
 """
-Real-time Flame & Fire Detection Engine for Surveillance Streams.
+Legacy color-candidate experiment — NOT used by the live Detector.
+Retained only for reproducing false positives in regression tests. Its scores are
+heuristic values, not fire probabilities. Never feed its output directly to alerts.
 
 Detects open flames, lighter flames, matches, candles, and structural/hazard fires
 of all scales (from small 10-pixel lighter flames to large infernos).

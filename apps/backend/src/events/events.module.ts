@@ -9,16 +9,18 @@ import { AlertsModule } from '../alerts/alerts.module';
 import { CameraModule } from '../camera/camera.module';
 import { FacesModule } from '../faces/faces.module';
 import { RecordingModule } from '../recording/recording.module';
+import { PeopleOperationsModule } from '../people-operations/people-operations.module';
 
 @Module({
   imports: [
+    PeopleOperationsModule,
     AiEventsModule,
     AlertsModule,
     JwtModule,
     ConfigModule,
     forwardRef(() => CameraModule),
     FacesModule,
-    RecordingModule,   // 🐦 Frigate: provides RecordingService for start_recording handler
+    RecordingModule, // 🐦 Frigate: provides RecordingService for start_recording handler
   ],
   providers: [EventsGateway, EngineHealthService],
   controllers: [EngineHealthController],

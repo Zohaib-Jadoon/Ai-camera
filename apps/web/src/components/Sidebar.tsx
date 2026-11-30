@@ -34,6 +34,7 @@ import {
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useAuthStore, type UserRole } from '@/store/auth-store';
+import { usePeopleQuery } from '@/hooks/use-people-operations';
 
 type NavItem = {
   name: string;
@@ -64,6 +65,7 @@ export const navItems: NavItem[] = [
   { name: 'Traffic Analytics',href: '/traffic',       icon: Car },
   { name: 'Safety Compliance',href: '/safety',        icon: HeartPulse },
   { name: 'Person ReID',      href: '/reid',          icon: Fingerprint,       minRole: 'SECURITY_OPERATOR' },
+  { name: 'Attendance Tracking', href: '/people-operations', icon: Users, minRole: 'SECURITY_OPERATOR' },
   { name: 'Forecasting',      href: '/forecast',      icon: TrendingUp },
   { name: 'Faces',            href: '/faces',         icon: Users,             minRole: 'SECURITY_OPERATOR' },
   { name: 'Zone Editor',      href: '/zones',         icon: Map,               minRole: 'SECURITY_OPERATOR' },
@@ -83,6 +85,8 @@ export default function Sidebar() {
   const pathname = usePathname();
   const [collapsed, setCollapsed] = useState(false);
   const user = useAuthStore((s) => s.user);
+  const engineHealth = usePeopleQuery<{ status: string }>('/system/ai-status', !!user, 15000);
+  const engineStatus = engineHealth.isError ? 'UNKNOWN' : engineHealth.data?.status ?? 'UNKNOWN';
   const logout = useAuthStore((s) => s.logout);
 
   const userRole: UserRole = (user?.role as UserRole) ?? 'VIEWER';
@@ -132,9 +136,9 @@ export default function Sidebar() {
           <Cpu className="w-3.5 h-3.5 text-blue-400 flex-shrink-0" />
           <div className="flex-1 min-w-0">
             <p className="text-[10px] font-semibold text-blue-300 uppercase tracking-wider">AI Engine</p>
-            <p className="text-[10px] text-blue-400/70">YOLOv8 • Online</p>
+            <p className="text-[10px] text-blue-400/70">{engineStatus}</p>
           </div>
-          <span className="w-2 h-2 bg-emerald-400 rounded-full live-indicator flex-shrink-0" />
+          <span className={cn('w-2 h-2 rounded-full flex-shrink-0', engineStatus === 'READY' ? 'bg-emerald-400 live-indicator' : 'bg-amber-400')} />
         </div>
       )}
 

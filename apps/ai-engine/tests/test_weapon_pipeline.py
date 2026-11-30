@@ -71,8 +71,13 @@ class RoutingTests(unittest.TestCase):
         source = (Path(__file__).parents[1] / 'src' / 'main.py').read_text(encoding='utf-8')
         tree = ast.parse(source)
         process = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == 'process_camera')
-        attributes = [node for node in ast.walk(process) if isinstance(node, ast.Attribute)]
-        self.assertTrue(any(node.attr == 'detect' and isinstance(node.value, ast.Name) and node.value.id == 'camera_detector' for node in attributes))
+        inference_calls = [node for node in ast.walk(process) if isinstance(node, ast.Call)
+                           and isinstance(node.func, ast.Attribute) and node.func.attr == 'run_in_executor']
+        self.assertTrue(any(len(node.args) >= 5 and isinstance(node.args[1], ast.Name)
+                            and node.args[1].id == 'detect_candidates'
+                            and isinstance(node.args[2], ast.Name) and node.args[2].id == 'camera_detector'
+                            and isinstance(node.args[3], ast.Name) and node.args[3].id == 'camera_weapon_specialist'
+                            for node in inference_calls))
         sync = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == '_sync_cameras')
         self.assertTrue(any(isinstance(node, ast.Tuple) and 'sop_name' in [item.value for item in node.elts if isinstance(item, ast.Constant)] for node in ast.walk(sync)))
         self.assertIn("'firearm'", ast.get_source_segment(source, process))

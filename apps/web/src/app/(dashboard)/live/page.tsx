@@ -1,4 +1,6 @@
 'use client';
+import { isWeaponType, corroboratedWeapon } from '@/lib/weapon-alert';
+import { isFireType, corroboratedFire } from '@/lib/fire-alert';
 
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
@@ -294,27 +296,30 @@ export default function LiveMonitoring() {
     };
 
     const alertHandler = (payload: any) => {
+      if ((isFireType(payload.object_type) || isFireType(payload.alert_type)) && !corroboratedFire(payload)) return;
       const objType = (payload.object_type || payload.alert_type || '').toUpperCase();
-      const isThreat = ['INTRUSION', 'WEAPON', 'KNIFE', 'GUN', 'FIGHT', 'FALL', 'SCISSORS',
-        'HANDGUN', 'PISTOL', 'RIFLE', 'FIREARM', 'SWORD', 'AXE', 'BAT', 'BASEBALL BAT',
-        'BLADE', 'DAGGER', 'MACHETE', 'FIRE', 'FLAME', 'SMOKE', 'LIGHTER', 'FIRE_DETECTED',
+      if (isWeaponType(objType) && !corroboratedWeapon(payload)) return;
+      const isThreat = isWeaponType(objType) || ['INTRUSION', 'FIGHT', 'FALL',
+        'FIRE', 'FLAME', 'SMOKE', 'LIGHTER', 'FIRE_DETECTED',
         'CONGESTION', 'TRAFFIC', 'WEAPON_DETECTED', 'FIGHT_DETECTED', 'FALL_DETECTED'
       ].some(t => objType.includes(t));
 
       if (isThreat && payload.camera_id) {
-        const isWeapon = ['WEAPON', 'KNIFE', 'GUN', 'BAT', 'PISTOL', 'RIFLE', 'SWORD', 'AXE', 'BLADE', 'DAGGER', 'MACHETE', 'SCISSORS'].some(w => objType.includes(w));
+        const isWeapon = isWeaponType(objType);
         const displayType = isWeapon ? 'WEAPON' : objType;
-        const msg = isWeapon ? '⚠️ Weapon Detected' : (payload.message || `⚠️ ${displayType} Detected`);
+        const msg = isWeapon ? 'Possible weapon — human review required' : isFireType(objType) ? 'Possible fire / smoke — human review required' : (payload.message || `⚠️ ${displayType} Detected`);
         triggerThreat(payload.camera_id, displayType, msg);
       }
     };
 
     const threatHandler = (payload: any) => {
-      const objType = (payload.object_type || (payload.alert_type === 'FIRE_DETECTED' ? 'FIRE' : 'WEAPON')).toUpperCase();
-      const isFire = ['FIRE', 'FLAME', 'SMOKE', 'LIGHTER', 'FIRE_DETECTED'].some(t => objType.includes(t));
-      const isWeapon = ['WEAPON', 'KNIFE', 'GUN', 'BAT', 'PISTOL', 'RIFLE', 'SWORD', 'AXE', 'BLADE', 'DAGGER', 'MACHETE', 'SCISSORS', 'WEAPON_DETECTED'].some(t => objType.includes(t));
+      if ((isFireType(payload.object_type) || isFireType(payload.alert_type)) && !corroboratedFire(payload)) return;
+      const objType = (payload.object_type || payload.alert_type || '').toUpperCase();
+      if (isWeaponType(objType) && !corroboratedWeapon(payload)) return;
+      const isFire = isFireType(objType) || isFireType(payload.alert_type);
+      const isWeapon = isWeaponType(objType);
       const displayLabel = isFire ? 'FIRE' : (isWeapon ? 'WEAPON' : objType);
-      const message = payload.message || (isFire ? `🔥 CRITICAL: FIRE DETECTED` : (isWeapon ? `⚠️ CRITICAL: WEAPON DETECTED` : `⚠️ CRITICAL: ${objType} DETECTED`));
+      const message = isWeapon ? 'Possible weapon — human review required' : isFire ? 'Possible fire / smoke — human review required' : (payload.message || `⚠️ CRITICAL: ${objType} DETECTED`);
       triggerThreat(payload.camera_id, displayLabel, message);
     };
 
@@ -334,9 +339,11 @@ export default function LiveMonitoring() {
 
     const handleIncomingDetection = (payload: any) => {
       if (!payload) return;
+      if ((isFireType(payload.object_type) || isFireType(payload.alert_type)) && !corroboratedFire(payload)) return;
       const camId = payload.camera_id;
       let objType = (payload.object_type || payload.alert_type || 'object').toLowerCase();
-      const isWeapon = ['weapon', 'knife', 'gun', 'bat', 'pistol', 'rifle', 'sword', 'axe', 'blade', 'dagger', 'machete', 'scissors'].some(w => objType.includes(w));
+      const isWeapon = isWeaponType(objType);
+      if (isWeapon && !corroboratedWeapon(payload)) return;
       if (isWeapon) {
         objType = 'weapon';
       }

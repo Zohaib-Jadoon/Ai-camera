@@ -17,6 +17,7 @@ export interface Camera {
 }
 
 export interface AlertItem {
+  message?: string | null;
   review_status?: 'PENDING' | 'CONFIRMED' | 'DISMISSED';
   id: string;
   event_id: string;
@@ -44,6 +45,8 @@ export interface Recording {
 }
 
 export interface Person {
+  enrolled?: boolean;
+  engine_sync_pending?: boolean;
   id: string;
   name: string;
   tag?: string;
@@ -319,11 +322,13 @@ export function useDeletePerson() {
 }
 
 export function useUploadImage() {
+  const qc = useQueryClient();
   return useMutation({
     mutationFn: async ({ personId, imageB64 }: { personId: string; imageB64: string }) => {
       const { data } = await api.post(`/faces/persons/${personId}/upload-image`, { image_b64: imageB64 });
       return data;
     },
+    onSuccess: () => Promise.all(['persons', 'people-operations'].map((key) => qc.invalidateQueries({ queryKey: [key] }))),
   });
 }
 

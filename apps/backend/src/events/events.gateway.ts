@@ -1,3 +1,4 @@
+import { isFireLabel, hasFireEvidence } from './fire-evidence';
 import {
   WebSocketGateway,
   WebSocketServer,
@@ -21,6 +22,12 @@ import { RecordingService } from '../recording/recording.service';
 import { ModuleRef } from '@nestjs/core';
 import { installSocketAuthentication } from './socket-auth';
 import { EngineHealthService } from './engine-health.service';
+import { PeopleOperationsService } from '../people-operations/people-operations.service';
+import {
+  EVERYDAY_OBJECTS,
+  isWeaponLabel,
+  hasWeaponEvidence,
+} from './weapon-evidence';
 
 /** Shared interface used by CameraService and ZoneService to broadcast updates. */
 export interface IBroadcastGateway {
@@ -34,11 +41,19 @@ export interface IBroadcastGateway {
 
 @WebSocketGateway({
   cors: {
-    origin: process.env.CORS_ORIGIN ? process.env.CORS_ORIGIN.split(',').map((o) => o.trim()) : '*',
+    origin: process.env.CORS_ORIGIN
+      ? process.env.CORS_ORIGIN.split(',').map((o) => o.trim())
+      : '*',
     credentials: true,
   },
 })
-export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, OnGatewayInit, OnModuleInit {
+export class EventsGateway
+  implements
+    OnGatewayConnection,
+    OnGatewayDisconnect,
+    OnGatewayInit,
+    OnModuleInit
+{
   @WebSocketServer()
   server: Server;
 
@@ -63,6 +78,7 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
     private recordingService: RecordingService,
     private moduleRef: ModuleRef,
     private engineHealth: EngineHealthService = new EngineHealthService(),
+    private peopleOperations?: PeopleOperationsService,
   ) {}
 
   onModuleInit() {
@@ -71,7 +87,12 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
   }
 
   afterInit(server: Server): void {
-    installSocketAuthentication(server, this.configService, this.jwtService, this.prisma);
+    installSocketAuthentication(
+      server,
+      this.configService,
+      this.jwtService,
+      this.prisma,
+    );
   }
 
   handleConnection(client: Socket): void {
@@ -82,7 +103,11 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
       return;
     }
     const expiresAt = client.data.expiresAt;
-    if (!client.data.user || !Number.isSafeInteger(expiresAt) || expiresAt <= Date.now()) {
+    if (
+      !client.data.user ||
+      !Number.isSafeInteger(expiresAt) ||
+      expiresAt <= Date.now()
+    ) {
       client.disconnect(true);
       return;
     }
@@ -113,7 +138,9 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
 
   private verifyAiEngine(client: Socket): boolean {
     if (!this.aiEngineSockets.has(client.id)) {
-      this.logger.warn(`Rejected unauthorized AI Engine event from client ${client.id}`);
+      this.logger.warn(
+        `Rejected unauthorized AI Engine event from client ${client.id}`,
+      );
       client.disconnect(true);
       return false;
     }
@@ -135,7 +162,15 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
   @SubscribeMessage('detection')
   async handleDetection(client: Socket, payload: Detection): Promise<void> {
     if (!this.verifyAiEngine(client)) return;
-    this.logger.log(`Detection: ${payload.object_type} cam=${payload.camera_id}`);
+    // Weapons have exactly one alert path: authenticated, corroborated threat_alert events.
+    if (
+      isWeaponLabel(payload?.object_type) ||
+      isFireLabel(payload?.object_type)
+    )
+      return;
+    this.logger.log(
+      `Detection: ${payload.object_type} cam=${payload.camera_id}`,
+    );
 
     try {
       const detection = await this.aiEventsService.createDetection({
@@ -147,12 +182,18 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
       });
 
       // Create an Alert row so the alerts dashboard shows it
-      await this.alertsService.createFromDetection(detection).catch((err) =>
-        this.logger.error(`Failed to create alert for detection: ${err.message}`),
-      );
+      if (!EVERYDAY_OBJECTS.has(payload.object_type.toLowerCase()))
+        await this.alertsService
+          .createFromDetection(detection)
+          .catch((err) =>
+            this.logger.error(
+              `Failed to create alert for detection: ${err.message}`,
+            ),
+          );
 
       this.server.emit('detection', { ...payload, id: detection.id });
-      this.server.emit('alert', { ...payload, detection_id: detection.id });
+      if (!EVERYDAY_OBJECTS.has(payload.object_type.toLowerCase()))
+        this.server.emit('alert', { ...payload, detection_id: detection.id });
     } catch (err) {
       this.logger.error(`Failed to persist detection: ${err.message}`);
     }
@@ -167,9 +208,14 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
   @SubscribeMessage('face_event')
   async handleFaceEvent(client: Socket, payload: any): Promise<void> {
     if (!this.verifyAiEngine(client)) return;
-    this.logger.log(`Received face event: ${JSON.stringify(payload)}`);
 
     try {
+      await this.peopleOperations?.observeFace(payload);
+      const roomNotices =
+        (await this.peopleOperations?.observeRoomFace(payload)) ?? [];
+      for (const notice of roomNotices)
+        this.server.emit('person_alert', notice);
+      if (roomNotices.length) await this.alertsService.invalidateActiveCount();
       await this.aiEventsService.createFaceEvent({
         camera_id: payload.camera_id,
         person_id: payload.person_id,
@@ -178,8 +224,14 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
       });
 
       // Custom alert for known persons
-      if (payload.is_known && payload.person_name) {
-        const alertMessage = payload.alert_message || `Person Identified: ${payload.person_name}`;
+      if (
+        payload.is_known &&
+        payload.person_name &&
+        payload.alert_enabled === true &&
+        payload.confirmed === true
+      ) {
+        const alertMessage =
+          payload.alert_message || `Person Identified: ${payload.person_name}`;
         try {
           await this.alertsService.create({
             event_id: `face-${payload.person_id || payload.person_name}-${Date.now()}`,
@@ -214,7 +266,9 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
   @SubscribeMessage('intrusion')
   async handleIntrusion(client: Socket, payload: any): Promise<void> {
     if (!this.verifyAiEngine(client)) return;
-    this.logger.log(`Intrusion: cam=${payload.camera_id} zone=${payload.zone_id}`);
+    this.logger.log(
+      `Intrusion: cam=${payload.camera_id} zone=${payload.zone_id}`,
+    );
 
     // Persist to Alert table so it appears in the dashboard
     try {
@@ -268,13 +322,21 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
         cameras.map(async (cam) => {
           const masks = await this.prisma.privacyMask.findMany({
             where: { camera_id: cam.id },
-            select: { x: true, y: true, width: true, height: true, label: true },
+            select: {
+              x: true,
+              y: true,
+              width: true,
+              height: true,
+              label: true,
+            },
           });
           return { ...cam, privacy_masks: masks };
         }),
       );
       client.emit('sync_cameras', camerasWithMasks);
-      this.logger.log(`Sent ${camerasWithMasks.length} cameras (with privacy masks) to client ${client.id}`);
+      this.logger.log(
+        `Sent ${camerasWithMasks.length} cameras (with privacy masks) to client ${client.id}`,
+      );
     } catch (err) {
       this.logger.error(`Failed to fetch cameras: ${err.message}`);
     }
@@ -286,9 +348,13 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
     try {
       const embeddings = await this.facesService.getAllEmbeddings();
       client.emit('sync_embeddings', embeddings);
-      this.logger.log(`Sent ${embeddings.length} face embeddings to AI Engine via socket`);
+      this.logger.log(
+        `Sent ${embeddings.length} face embeddings to AI Engine via socket`,
+      );
     } catch (err) {
-      this.logger.error(`Failed to fetch embeddings for AI Engine: ${err.message}`);
+      this.logger.error(
+        `Failed to fetch embeddings for AI Engine: ${err.message}`,
+      );
     }
   }
 
@@ -303,13 +369,21 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
         cameras.map(async (cam) => {
           const masks = await this.prisma.privacyMask.findMany({
             where: { camera_id: cam.id },
-            select: { x: true, y: true, width: true, height: true, label: true },
+            select: {
+              x: true,
+              y: true,
+              width: true,
+              height: true,
+              label: true,
+            },
           });
           return { ...cam, privacy_masks: masks };
         }),
       );
       this.emitToAiEngines('sync_cameras', camerasWithMasks);
-      this.logger.log(`Sent sync_cameras (${camerasWithMasks.length} cameras) to authenticated engines`);
+      this.logger.log(
+        `Sent sync_cameras (${camerasWithMasks.length} cameras) to authenticated engines`,
+      );
     } catch (err) {
       this.logger.error(`broadcastCameraSync failed: ${err.message}`);
     }
@@ -325,7 +399,10 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
       // the base Camera type doesn't declare the relation field.
       const camera = (await this.cameraService.findOne(cameraId)) as any;
       if (!camera) return;
-      this.server.emit('sync_zones', { camera_id: cameraId, zones: camera.zones ?? [] });
+      this.server.emit('sync_zones', {
+        camera_id: cameraId,
+        zones: camera.zones ?? [],
+      });
       this.logger.log(`Broadcast sync_zones for camera ${cameraId}`);
     } catch (err) {
       this.logger.error(`broadcastZoneSync failed: ${err.message}`);
@@ -359,17 +436,21 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
     this.streamTestBus.emit(payload?.request_id, payload);
   }
 
-
   async extractFaceEmbedding(imageB64: string): Promise<number[]> {
     if (!this.isAiEngineConnected()) {
       throw new Error('AI Engine is not connected');
     }
-    
+
     const requestId = `extract-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-    
+
     return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.streamTestBus.removeListener(requestId, onResult);
+        reject(new Error('Face extraction timed out'));
+      }, 15000);
       // Setup listener on the internal bus
       const onResult = (result: any) => {
+        clearTimeout(timer);
         if (result.error) {
           reject(new Error(result.error));
         } else if (!result.embedding) {
@@ -378,17 +459,14 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
           resolve(result.embedding);
         }
       };
-      
+
       this.streamTestBus.once(requestId, onResult);
-      
+
       // Emit to AI Engine
-      this.emitToAiEngines('extract_face', { request_id: requestId, image_b64: imageB64 });
-      
-      // Timeout after 15 seconds
-      setTimeout(() => {
-        this.streamTestBus.removeListener(requestId, onResult);
-        reject(new Error('Face extraction timed out'));
-      }, 15000);
+      this.emitToAiEngines('extract_face', {
+        request_id: requestId,
+        image_b64: imageB64,
+      });
     });
   }
 
@@ -457,13 +535,19 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
     const { camera_id, trigger, duration_sec, record_url } = payload ?? {};
     if (!camera_id || !trigger) return;
     try {
-      await this.recordingService.startClip(camera_id, trigger, duration_sec ?? 30, record_url);
-      this.logger.log(`Recording started for camera ${camera_id} trigger=${trigger}`);
+      await this.recordingService.startClip(
+        camera_id,
+        trigger,
+        duration_sec ?? 30,
+        record_url,
+      );
+      this.logger.log(
+        `Recording started for camera ${camera_id} trigger=${trigger}`,
+      );
     } catch (err) {
       this.logger.error('Failed to start recording');
     }
   }
-
 
   // ── Advanced AI Event Handlers ──────────────────────────────────────────
 
@@ -474,7 +558,9 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
   @SubscribeMessage('congestion')
   async handleCongestion(_client: Socket, payload: any): Promise<void> {
     if (!this.verifyAiEngine(_client)) return;
-    this.logger.warn(`Congestion ${payload?.level}: cam=${payload?.camera_id} zone=${payload?.zone_name} vehicles=${payload?.vehicle_count}`);
+    this.logger.warn(
+      `Congestion ${payload?.level}: cam=${payload?.camera_id} zone=${payload?.zone_name} vehicles=${payload?.vehicle_count}`,
+    );
     try {
       await this.alertsService.create({
         event_id: `congestion-${payload.camera_id}-${Date.now()}`,
@@ -485,7 +571,10 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
     } catch (err) {
       this.logger.error(`Failed to persist congestion alert: ${err.message}`);
     }
-    this.server.emit('alert', { ...payload, object_type: `CONGESTION_${payload.level}` });
+    this.server.emit('alert', {
+      ...payload,
+      object_type: `CONGESTION_${payload.level}`,
+    });
   }
 
   /**
@@ -495,7 +584,9 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
   @SubscribeMessage('speed_violation')
   async handleSpeedViolation(_client: Socket, payload: any): Promise<void> {
     if (!this.verifyAiEngine(_client)) return;
-    this.logger.warn(`Speed violation: cam=${payload?.camera_id} track=${payload?.track_id} ${payload?.speed_kmh} km/h`);
+    this.logger.warn(
+      `Speed violation: cam=${payload?.camera_id} track=${payload?.track_id} ${payload?.speed_kmh} km/h`,
+    );
     try {
       await this.alertsService.create({
         event_id: `speed-${payload.camera_id}-${payload.track_id}-${Date.now()}`,
@@ -515,7 +606,9 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
   @SubscribeMessage('wrong_way')
   async handleWrongWay(_client: Socket, payload: any): Promise<void> {
     if (!this.verifyAiEngine(_client)) return;
-    this.logger.warn(`Wrong-way: cam=${payload?.camera_id} track=${payload?.track_id} line=${payload?.line_name}`);
+    this.logger.warn(
+      `Wrong-way: cam=${payload?.camera_id} track=${payload?.track_id} line=${payload?.line_name}`,
+    );
     try {
       await this.alertsService.create({
         event_id: `wrongway-${payload.camera_id}-${payload.track_id}-${Date.now()}`,
@@ -539,15 +632,57 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
   @SubscribeMessage('threat_alert')
   async handleThreatAlert(_client: Socket, payload: any): Promise<void> {
     if (!this.verifyAiEngine(_client)) return;
-    const rawType = (payload?.object_type || 'WEAPON').toUpperCase();
-    const isFire = ['FIRE', 'FLAME', 'SMOKE', 'LIGHTER'].some(f => rawType.includes(f));
-    const isWeapon = ['WEAPON', 'KNIFE', 'GUN', 'BAT', 'PISTOL', 'RIFLE', 'SWORD', 'AXE', 'BLADE', 'DAGGER', 'MACHETE', 'SCISSORS'].some(w => rawType.includes(w));
-    const objType = isFire ? 'FIRE' : (isWeapon ? 'WEAPON' : rawType);
-    const alertType = payload?.alert_type || (isFire ? 'FIRE_DETECTED' : (isWeapon ? 'WEAPON_DETECTED' : 'THREAT_DETECTED'));
-    const message = payload?.message || (isFire ? '🔥 Fire Detected' : (isWeapon ? '⚠️ Weapon Detected' : '⚠️ Threat Detected'));
-    const alertTitle = payload?.alert_title || (isFire ? '🔥 FIRE DETECTED' : (isWeapon ? '⚠️ WEAPON DETECTED' : `⚠️ ${objType} DETECTED`));
+    if (typeof payload?.object_type !== 'string') return;
+    const rawType = payload.object_type.toUpperCase();
+    if (
+      EVERYDAY_OBJECTS.has(rawType.toLowerCase()) &&
+      (!payload.alert_type || String(payload.alert_type).includes('WEAPON'))
+    )
+      return;
+    if (
+      (isWeaponLabel(rawType) ||
+        String(payload.alert_type).includes('WEAPON')) &&
+      !hasWeaponEvidence(payload)
+    ) {
+      this.logger.debug(
+        'Rejected weapon alert without current multi-frame/crop evidence',
+      );
+      return;
+    }
+    const isFire = isFireLabel(rawType) || isFireLabel(payload.alert_type);
+    if (isFire && !hasFireEvidence(payload)) {
+      this.logger.debug(
+        'Rejected fire alert without model/crop/temporal evidence',
+      );
+      return;
+    }
+    const isWeapon = isWeaponLabel(rawType);
+    const objType = isFire ? 'FIRE' : isWeapon ? 'WEAPON' : rawType;
+    const alertType =
+      payload?.alert_type ||
+      (isFire
+        ? 'FIRE_DETECTED'
+        : isWeapon
+          ? 'WEAPON_DETECTED'
+          : 'THREAT_DETECTED');
+    const message =
+      payload?.message ||
+      (isFire
+        ? '🔥 Fire Detected'
+        : isWeapon
+          ? '⚠️ Weapon Detected'
+          : '⚠️ Threat Detected');
+    const alertTitle =
+      payload?.alert_title ||
+      (isFire
+        ? '🔥 FIRE DETECTED'
+        : isWeapon
+          ? '⚠️ WEAPON DETECTED'
+          : `⚠️ ${objType} DETECTED`);
     const camId = payload?.camera_id;
-    this.logger.warn(`🚨 THREAT ALERT: ${objType} (${alertType}) cam=${camId} severity=${payload?.severity || 'CRITICAL'}`);
+    this.logger.warn(
+      `🚨 THREAT ALERT: ${objType} (${alertType}) cam=${camId} severity=${payload?.severity || 'CRITICAL'}`,
+    );
 
     // Broadcast immediately to all web clients so UI can flash red + sound siren
     this.server.emit('threat_alert', {
@@ -560,12 +695,17 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
     });
 
     // Persist alert to DB asynchronously (don't await — don't block the hot path)
-    this.alertsService.create({
-      event_id: `threat-${camId}-${Date.now()}`,
-      alert_type: alertType,
-      camera_id: camId,
-      object_type: objType,
-    }).catch((err) => this.logger.error(`Failed to persist threat alert: ${err.message}`));
+    this.alertsService
+      .create({
+        event_id: `threat-${camId}-${Date.now()}`,
+        alert_type: alertType,
+        camera_id: camId,
+        object_type: objType,
+        message,
+      })
+      .catch((err) =>
+        this.logger.error(`Failed to persist threat alert: ${err.message}`),
+      );
   }
 
   /**
@@ -596,7 +736,9 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
   @SubscribeMessage('plate_detected')
   async handlePlateDetected(_client: Socket, payload: any): Promise<void> {
     if (!this.verifyAiEngine(_client)) return;
-    this.logger.log(`Plate detected: cam=${payload?.camera_id} plate=${payload?.plate_text}`);
+    this.logger.log(
+      `Plate detected: cam=${payload?.camera_id} plate=${payload?.plate_text}`,
+    );
     // Persist as a detection event, not necessarily an alert (informational)
     try {
       await this.aiEventsService.createDetection({
@@ -616,10 +758,24 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
    * Payload: { camera_id, track_id, global_id, matched_camera, similarity, sighting_count, timestamp }
    */
   @SubscribeMessage('reid_match')
-  handleReIDMatch(_client: Socket, payload: any): void {
+  async handleReIDMatch(_client: Socket, payload: any): Promise<void> {
     if (!this.verifyAiEngine(_client)) return;
-    this.logger.log(`ReID match: global=${payload?.global_id} cam=${payload?.camera_id} ↔ ${payload?.matched_camera} sim=${payload?.similarity}`);
+    try {
+      await this.peopleOperations?.journey(payload);
+    } catch {
+      this.logger.warn('Could not persist cross-camera candidate');
+    }
     this.server.emit('reid_match', payload);
+  }
+
+  @SubscribeMessage('person_count')
+  async handlePersonCount(client: Socket, payload: any): Promise<void> {
+    if (!this.verifyAiEngine(client)) return;
+    try {
+      await this.peopleOperations?.count(payload);
+    } catch {
+      this.logger.warn('Could not persist person count');
+    }
   }
 
   /**
@@ -629,7 +785,9 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
   @SubscribeMessage('clip_search_result')
   handleCLIPSearchResult(_client: Socket, payload: any): void {
     if (!this.verifyAiEngine(_client)) return;
-    this.logger.log(`CLIP search result: ${payload?.results?.length ?? 0} matches`);
+    this.logger.log(
+      `CLIP search result: ${payload?.results?.length ?? 0} matches`,
+    );
     this.streamTestBus.emit(payload?.request_id, payload);
   }
 
@@ -642,7 +800,10 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
   async handleSearchVideo(client: Socket, payload: any): Promise<void> {
     const query = payload?.query;
     if (!query) {
-      client.emit('search_video_result', { results: [], error: 'No query provided' });
+      client.emit('search_video_result', {
+        results: [],
+        error: 'No query provided',
+      });
       return;
     }
 
@@ -703,7 +864,9 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
   @SubscribeMessage('forecast_result')
   handleForecastResult(_client: Socket, payload: any): void {
     if (!this.verifyAiEngine(_client)) return;
-    this.logger.log(`Forecast result: ${payload?.forecast?.length ?? 0} predictions`);
+    this.logger.log(
+      `Forecast result: ${payload?.forecast?.length ?? 0} predictions`,
+    );
     this.streamTestBus.emit(payload?.request_id, payload);
   }
 }

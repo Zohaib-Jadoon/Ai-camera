@@ -79,6 +79,16 @@ model Camera {
   privacyMasks PrivacyMask[]  // 🐦 Frigate: regions blacked-out before AI processing
   recordings   Recording[]    // 🐦 Frigate: event-triggered clips with retention
   alertRules   AlertRule[]
+  face_enabled Boolean       @default(true)
+  face_det_size Int          @default(640)
+  face_min_pixels Int        @default(64)
+  face_match_threshold Float @default(0.6)
+  attendance_role String     @default("OFF")
+  movement_role String       @default("OFF")
+  reid_enabled Boolean       @default(false)
+  reid_group String          @default("")
+  count_enabled Boolean      @default(true)
+  countSamples PersonCountSample[]
   createdAt    DateTime       @default(now())
   updatedAt    DateTime       @updatedAt
 }
@@ -117,8 +127,48 @@ model Person {
   alert_enabled  Boolean         @default(false)  // Whether to trigger alerts for this person
   faceEmbeddings FaceEmbedding[]
   faceEvents     FaceEvent[]
+  attendance_enabled Boolean @default(false)
+  attendance_timezone String @default("Asia/Karachi")
+  shift_start_minute Int      @default(540)
+  shift_end_minute Int        @default(1020)
+  attendanceRecords AttendanceRecord[]
+  room_entry_alerts Boolean @default(false)
+  room_exit_alerts Boolean @default(false)
+  room_camera_ids String[] @default([])
+  room_cooldown_sec Int @default(10)
+  roomState PersonRoomState?
+  roomMovements PersonRoomMovement[]
   createdAt      DateTime        @default(now())
   updatedAt      DateTime        @updatedAt
+}
+
+model PersonRoomState {
+  person_id String @id
+  person Person @relation(fields: [person_id], references: [id], onDelete: Cascade)
+  room_id String
+  room_name String
+  camera_id String
+  inside Boolean
+  last_seen DateTime
+  changed_at DateTime
+}
+
+model PersonRoomMovement {
+  id String @id @default(uuid())
+  person_id String
+  person Person @relation(fields: [person_id], references: [id], onDelete: Cascade)
+  room_id String
+  room_name String
+  camera_id String
+  camera_name String
+  action String
+  evidence String
+  confidence Float
+  timestamp DateTime
+  message String
+  alert_id String?
+  @@index([person_id, timestamp])
+  @@index([timestamp])
 }
 
 model FaceEmbedding {
@@ -127,6 +177,61 @@ model FaceEmbedding {
   person           Person  @relation(fields: [person_id], references: [id], onDelete: Cascade)
   embedding_vector Float[]
   createdAt        DateTime @default(now())
+}
+
+// AI observations are provisional, never payroll or disciplinary decisions.
+model AttendanceRecord {
+  id String @id @default(uuid())
+  person_id String
+  person Person @relation(fields: [person_id], references: [id], onDelete: Cascade)
+  day String
+  mode String
+  timezone String
+  shift_start_minute Int
+  shift_end_minute Int
+  first_seen DateTime
+  last_seen DateTime
+  entry_at DateTime?
+  exit_at DateTime?
+  observations Int @default(1)
+  camera_ids String[]
+  review_status String @default("PENDING")
+  reviewed_by String?
+  reviewed_at DateTime?
+  review_note String?
+  revision Int @default(1)
+  @@unique([person_id, day, mode])
+  @@index([day, mode])
+}
+
+model PersonCountSample {
+  id String @id @default(uuid())
+  camera_id String
+  camera Camera @relation(fields: [camera_id], references: [id], onDelete: Cascade)
+  timestamp DateTime
+  count Int
+  @@unique([camera_id, timestamp])
+  @@index([timestamp])
+}
+
+model AttendanceReceipt {
+  id String @id
+  timestamp DateTime
+  @@index([timestamp])
+}
+
+model PersonJourney {
+  id String @id @default(uuid())
+  global_id String
+  camera_id String
+  previous_camera_id String
+  track_id String
+  similarity Float
+  model String
+  timestamp DateTime
+  @@unique([global_id, camera_id, track_id, timestamp])
+  @@index([timestamp])
+  @@index([global_id, timestamp])
 }
 
 model FaceEvent {
@@ -147,6 +252,7 @@ model Alert {
   id         String       @id @default(uuid())
   event_id   String
   alert_type String
+  message    String?
   status     AlertStatus  @default(PENDING)
   severity   AlertSeverity @default(MEDIUM)
   camera_id  String?
