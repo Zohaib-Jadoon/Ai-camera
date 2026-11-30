@@ -22,7 +22,9 @@ import { ConfigModule, ConfigService } from '@nestjs/config';
       useFactory: (config: ConfigService) => ({
         secret: config.getOrThrow<string>('JWT_SECRET'),
         signOptions: {
-          expiresIn: config.get<string>('JWT_EXPIRES_IN', '15m') as any,
+          expiresIn: (config.get<string>('JWT_EXPIRES_IN') ||
+            config.get<string>('JWT_EXPIRY') ||
+            '15m') as any,
         },
       }),
       inject: [ConfigService],

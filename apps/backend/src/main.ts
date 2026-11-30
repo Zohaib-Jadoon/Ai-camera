@@ -1,4 +1,5 @@
 import { NestFactory } from '@nestjs/core';
+import { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './app.module';
 import { ValidationPipe, Logger } from '@nestjs/common';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
@@ -6,17 +7,21 @@ import * as helmet from 'helmet';
 import compression from 'compression';
 import { ConfigService } from '@nestjs/config';
 import * as express from 'express';
+import { APP_VALIDATION_PIPE_OPTIONS } from './common/pipes/validation-pipe.options';
 
 async function bootstrap() {
   const logger = new Logger('Bootstrap');
 
   // bodyParser: false — we register our own parser with a 20 MB limit.
   // NestJS/Express default is 100 KB which breaks face photo base64 uploads.
-  const app = await NestFactory.create(AppModule, {
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     logger: ['error', 'warn', 'log', 'debug'],
     bodyParser: false,
   });
   app.enableShutdownHooks();
+
+  // Honour X-Forwarded-For / X-Forwarded-Proto from reverse proxy (nginx)
+  app.set('trust proxy', 1);
 
   // ── Body parser — MUST be first middleware ────────────────────────────────
   // 20 MB gives plenty of headroom for compressed face photos (~50–200 KB).
@@ -56,15 +61,26 @@ async function bootstrap() {
   app.use(compression());
 
   // ── CORS ──────────────────────────────────────────────────────────────────
-  // credentials:true + origin:'*' is rejected by browsers.
-  // When CORS_ORIGIN is '*' we reflect the request origin so credentials work.
   const corsOrigin = configService.get<string>('CORS_ORIGIN', '*');
-  const allowedOrigins = corsOrigin === '*' ? null : corsOrigin.split(',').map((o) => o.trim());
+  const trimmedCors = corsOrigin.trim();
+  if (isProduction && (trimmedCors === '*' || !trimmedCors)) {
+    throw new Error('CORS_ORIGIN must explicitly list allowed origins in production');
+  }
+  const allowedOrigins =
+    trimmedCors === '*'
+      ? null
+      : trimmedCors
+          .split(',')
+          .map((o) => o.trim())
+          .filter(Boolean);
 
   app.enableCors({
     origin: allowedOrigins
       ? allowedOrigins
-      : (requestOrigin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => {
+      : (
+          requestOrigin: string | undefined,
+          callback: (err: Error | null, allow?: boolean) => void,
+        ) => {
           callback(null, true);
         },
     credentials: true,
@@ -73,23 +89,13 @@ async function bootstrap() {
   });
 
   // ── Validation pipe ───────────────────────────────────────────────────────
-  app.useGlobalPipes(
-    new ValidationPipe({
-      whitelist: true,
-      forbidNonWhitelisted: true,
-      transform: true,
-      transformOptions: { enableImplicitConversion: true },
-    }),
-  );
+  app.useGlobalPipes(new ValidationPipe(APP_VALIDATION_PIPE_OPTIONS));
 
   // GlobalExceptionFilter is registered via APP_FILTER in AppModule (DI-aware).
   // DO NOT add app.useGlobalFilters() here — it would create a second, non-DI instance.
 
   // ── API prefix ────────────────────────────────────────────────────────────
   app.setGlobalPrefix('api');
-
-  // ── Graceful shutdown ─────────────────────────────────────────────────────
-  app.enableShutdownHooks();
 
   // ── Swagger (dev only) ────────────────────────────────────────────────────
   if (!isProduction) {

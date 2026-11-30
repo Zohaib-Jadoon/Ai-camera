@@ -34,6 +34,7 @@ import { CameraGroupsModule } from './camera-groups/camera-groups.module';
 import { TrainingModule } from './training/training.module';
 import { RolesGuard } from './auth/roles.guard';
 import { JwtAuthGuard } from './auth/jwt-auth.guard';
+import { ValkeyCacheStore } from './common/cache/valkey-store';
 import * as Joi from 'joi';
 
 @Module({
@@ -53,24 +54,42 @@ import * as Joi from 'joi';
         CAMERA_ENCRYPTION_KEY_ID: Joi.string().pattern(/^[a-zA-Z0-9_-]{1,40}$/).default('primary'),
         ALLOW_LEGACY_CAMERA_CREDENTIALS: Joi.string().valid('true', 'false').default('true'),
         ALLOW_SELF_REGISTRATION: Joi.string().valid('true', 'false').default('false'),
-        JWT_EXPIRES_IN: Joi.string().default('15m'),
-        PORT: Joi.number().default(3001),
-        CORS_ORIGIN: Joi.string().default('*'),
-        CACHE_TTL: Joi.number().default(30),
+        JWT_EXPIRES_IN: Joi.string().optional(),
+        JWT_EXPIRY: Joi.string().optional(),
+        JWT_REFRESH_EXPIRY: Joi.string().default('7d'),
+        PORT: Joi.number().port().default(3001),
         NODE_ENV: Joi.string()
           .valid('development', 'production', 'test')
           .default('development'),
+        CORS_ORIGIN: Joi.when('NODE_ENV', {
+          is: 'production',
+          then: Joi.string().trim().invalid('*').required(),
+          otherwise: Joi.string().default('*'),
+        }),
+        CACHE_URL: Joi.string()
+          .uri({ scheme: ['redis', 'rediss'] })
+          .allow('')
+          .optional(),
+        CACHE_TTL: Joi.number().min(1).default(30),
+        SMTP_PORT: Joi.number().port().default(587),
       }),
       validationOptions: { abortEarly: false },
     }),
 
-    // In-process cache (no external dependency in dev; swap to redis store in prod)
+    // Shared Valkey/Redis store when CACHE_URL is set, with bounded timeout & in-memory fallback
     CacheModule.registerAsync({
       isGlobal: true,
-      useFactory: (config: ConfigService) => ({
-        ttl: config.get<number>('CACHE_TTL', 30) * 1000,
-        max: 1000,
-      }),
+      useFactory: (config: ConfigService): Record<string, any> => {
+        const ttl = config.get<number>('CACHE_TTL', 30) * 1000;
+        const cacheUrl = config.get<string>('CACHE_URL')?.trim();
+        if (cacheUrl) {
+          return {
+            ttl,
+            stores: [new ValkeyCacheStore(cacheUrl, { timeoutMs: 250 })],
+          };
+        }
+        return { ttl, max: 1000 };
+      },
       inject: [ConfigService],
     }),
 
