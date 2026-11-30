@@ -1,12 +1,10 @@
 'use client';
 
-import { useRef, useEffect } from 'react';
 import Link from 'next/link';
 import Image from 'next/image';
-import { motion, useScroll, useSpring } from 'framer-motion';
+import { motion } from 'framer-motion';
 import MarketingNav from '@/components/MarketingNav';
 import BackgroundParticles from '@/components/BackgroundParticles';
-import Scene3D from '@/components/Scene3D';
 import AIVideoDemo from '@/components/AIVideoDemo';
 import SystemPipeline from '@/components/SystemPipeline';
 import BentoGrid from '@/components/BentoGrid';
@@ -25,31 +23,10 @@ const fStagger = {
 };
 
 export default function Home() {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const scrollProgressRef = useRef<number>(0);
-
-  const { scrollYProgress } = useScroll({
-    target: containerRef,
-    offset: ['start start', 'end end']
-  });
-
-  const smoothProgress = useSpring(scrollYProgress, {
-    damping: 25,
-    stiffness: 80,
-    restDelta: 0.001
-  });
-
-  useEffect(() => {
-    return smoothProgress.on('change', (latest) => {
-      scrollProgressRef.current = latest;
-    });
-  }, [smoothProgress]);
-
   return (
-    <div ref={containerRef} className="relative min-h-screen bg-[#050814] text-slate-100 selection:bg-sky-500/20 selection:text-sky-300 overflow-x-hidden">
+    <div className="relative min-h-screen bg-[#050814] text-slate-100 selection:bg-sky-500/20 selection:text-sky-300 overflow-x-hidden">
       {/* Ambient background layers */}
       <BackgroundParticles />
-      <Scene3D scrollProgress={scrollProgressRef} />
       <MarketingNav />
 
       {/* Hero Section */}
