@@ -36,10 +36,7 @@ function LoginForm() {
     }
   };
 
-  const handleGoogleLogin = () => {
-    const base = (process.env.NEXT_PUBLIC_API_URL || '').replace(/\/+$/, '');
-    window.location.href = `${base}/api/auth/google`;
-  };
+  const googleAuthHref = `${(process.env.NEXT_PUBLIC_API_URL || '').replace(/\/+$/, '')}/api/auth/google`;
 
   return (
     <div className="relative z-10 w-full max-w-md mx-4">
@@ -131,12 +128,12 @@ function LoginForm() {
           <div className="flex-grow border-t border-white/[0.04]" />
         </div>
 
-        <button
-          onClick={handleGoogleLogin}
+        <a
+          href={googleAuthHref}
           className="w-full py-2.5 rounded-lg bg-white/5 border border-white/10 hover:bg-white/10 text-slate-200 text-sm font-semibold flex items-center justify-center gap-2 transition-all"
         >
           Sign in with Google
-        </button>
+        </a>
 
         <p className="text-xs text-center text-slate-500 mt-2">
           New operator?{' '}

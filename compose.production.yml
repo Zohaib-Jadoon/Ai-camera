@@ -69,13 +69,14 @@ services:
     build: { context: ., dockerfile: apps/ai-engine/Dockerfile }
     restart: unless-stopped
     init: true
+    secrets: [engine_key]
     environment:
       BACKEND_WS_URL: http://backend:3001
       AI_ENGINE_KEY_FILE: /run/secrets/engine_key
       YOLO_MODEL: /models/yolov8n.pt
+      SNAPSHOT_DIR: /app/snapshots
       ENGINE_HEALTH_FILE: /tmp/engine-heartbeat
-    secrets: [engine_key]
-    volumes: ["${MODELS_PATH:?Set MODELS_PATH}:/models:ro"]
+    volumes: ["${MODELS_PATH:?Set MODELS_PATH}:/models:ro", "snapshots:/app/snapshots"]
     healthcheck:
       test: [CMD, python, -c, "import pathlib,time; p=pathlib.Path('/tmp/engine-heartbeat'); exit(0 if p.exists() and time.time()-p.stat().st_mtime<65 else 1)"]
       interval: 30s

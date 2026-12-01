@@ -9,7 +9,7 @@ The repository is an **npm workspaces monorepo** with three JavaScript/TypeScrip
 | App / Package | Tech Stack | Purpose |
 |---|---|---|
 | `apps/backend` | NestJS 11 + Prisma 6 + PostgreSQL + Socket.IO | REST API, WebSocket gateway, auth, persistence |
-| `apps/web` | Next.js 16.2.5 + React 19 + Tailwind CSS v4 | Web dashboard (marketing pages + auth + full dashboard) |
+| `apps/web` | Next.js 16.4.6 + React 19 + Tailwind CSS v4 | Web dashboard (marketing pages + auth + full dashboard) |
 | `apps/ai-engine` | Python 3.11 + asyncio + YOLOv8 + InsightFace + OpenCV | Real-time multi-camera video processing engine |
 | `packages/types` | TypeScript | Shared type definitions consumed by backend and web |
 
@@ -81,7 +81,7 @@ There is **no mobile app** in this repository (the `apps/mobile` workspace no lo
 
 ### Web (`apps/web`)
 
-- **Framework:** Next.js 16.2.5 (App Router), React 19.2.4
+- **Framework:** Next.js 16.4.6 (App Router), React 19.2.4
 - **Styling:** Tailwind CSS v4 (`tailwindcss@^4`) + `tw-animate-css`; uses `lightningcss` for processing
 - **UI:** shadcn/ui component pattern (`@base-ui/react`, `class-variance-authority`, `tailwind-merge`, `lucide-react`)
 - **State:** Zustand 5 (`useAuthStore` in `src/store/auth-store.ts`) with `persist` middleware (localStorage)
@@ -214,10 +214,10 @@ src/app/
 
 ### Prerequisites
 
-- Node.js 20+ (for backend and web)
-- Python 3.11 + pip (for AI Engine)
+- Node.js 20+ (24 LTS recommended, for backend and web)
+- Python 3.11+ (3.12 recommended) + pip (for AI Engine)
 - PostgreSQL 16 running locally or via Docker
-- Populate `apps/backend/.env` and `apps/web/.env.local` (see Environment Variables section)
+- Populate `apps/backend/.env`, `apps/web/.env.local`, and `apps/ai-engine/.env` (see Environment Variables section)
 
 ### Root-level (npm workspaces)
 
@@ -234,17 +234,18 @@ cd apps/backend
 
 npm run start:dev          # watch mode (NestJS CLI) — listens on port 3001
 npm run build              # NestJS compile → dist/
-npm run start:prod         # node dist/main
+npm run start:prod         # node dist/src/main.js
 npm run test               # Jest unit tests (*.spec.ts)
 npm run test:e2e           # Jest e2e tests (test/jest-e2e.json)
 npm run test:cov           # Jest with coverage
 npm run format             # prettier --write
-npm run lint               # eslint --fix
+npm run lint               # eslint (read-only)
+npm run lint:fix           # eslint --fix
 
 # Database
-npx prisma migrate dev     # run Prisma migrations in dev
+npx prisma migrate deploy  # apply checked-in SQL migrations (or prisma migrate dev locally)
 npx prisma generate        # regenerate Prisma Client after schema changes
-npx ts-node prisma/seed.ts # seed the initial ADMIN account (idempotent)
+SEED_ADMIN_PASSWORD="<strong-password>" npx ts-node prisma/seed.ts # seed initial ADMIN account (idempotent)
 ```
 
 ### Web
@@ -253,33 +254,30 @@ npx ts-node prisma/seed.ts # seed the initial ADMIN account (idempotent)
 cd apps/web
 
 npm run dev    # next dev — listens on port 3000
-npm run build  # next build
+npm run build  # next build (uses src/proxy.ts for route auth gating)
 npm run start  # next start (production server)
-npm run lint   # eslint
+npm run test   # node --test tests/*.test.mjs
+npm run lint   # eslint (npx eslint . --max-warnings=0 for zero-warning gate)
 ```
 
-> **Port conflict:** if another process holds port 3000, Next.js will try 3001 and then fail because NestJS is already there. Kill all node processes first:
-> ```powershell
-> taskkill /F /IM node.exe /T
-> ```
-> Then start the backend first, then the web.
+> **Port conflict:** if another process holds port 3000, Next.js will try 3001 and then fail because NestJS is already there. Kill conflicting processes first, then start backend before web.
 
 ### AI Engine
 
 ```bash
 cd apps/ai-engine
 
-# Create a Python 3.11 virtual environment first
+# Create a Python 3.11+ virtual environment first (3.12 recommended)
 python -m venv .venv
 .venv\Scripts\activate          # Windows
 pip install -r requirements.txt
 
-# Run (development, with auto-reload)
-uvicorn src.main:app --reload --host 0.0.0.0 --port 8000
+# Run via launcher (holds lifecycle port + auto-reload)
+python -X utf8 -m src.launcher --reload
 
 # Or via npm scripts in this workspace
-npm run dev    # uvicorn src.main:app --reload --host 0.0.0.0 --port 8000
-npm run start  # uvicorn src.main:app --host 0.0.0.0 --port 8000
+npm run dev    # .venv python -m src.launcher --reload
+npm run start  # .venv python -m src.launcher
 ```
 
 ### Full Stack (Docker)
@@ -297,8 +295,8 @@ Brings up: postgres, valkey, backend (runs `npx prisma generate` in Dockerfile b
 ### `apps/backend/.env`
 
 ```env
-# Database
-DATABASE_URL="postgresql://USER:PASS@localhost:5432/ai-camera?schema=public&connection_limit=20"
+# Database (supply credentials via local .env or secret manager, never commit passwords)
+DATABASE_URL="postgresql://<db-user>@localhost:5432/ai-camera?schema=public&connection_limit=20"
 
 # Auth — use cryptographically random 32-byte hex strings in production
 JWT_SECRET="<64-char hex>"
@@ -312,7 +310,14 @@ PORT=3001
 CORS_ORIGIN="http://localhost:3000,http://localhost:8081"
 NODE_ENV=development
 
+# Security & encryption
+CAMERA_ENCRYPTION_KEY="<32-byte key>"
+ALLOW_SELF_REGISTRATION=false
+ALLOW_LEGACY_CAMERA_CREDENTIALS=true
+SEED_ADMIN_PASSWORD=
+
 # Cache
+CACHE_URL=redis://localhost:6379
 CACHE_TTL=30
 
 # AI Engine shared secret (must match AI_ENGINE_KEY in ai-engine)
@@ -415,25 +420,29 @@ Core Prisma models (all use UUID primary keys):
 
 ```bash
 cd apps/backend
-npm run test           # Jest — matches *.spec.ts in src/
+npm run test           # Jest — 39 test suites (*.spec.ts in src/)
 npm run test:cov       # with coverage report
-npm run test:e2e       # e2e tests in test/ directory
+npm run test:e2e       # e2e tests in test/ directory (/api prefix + ValidationPipe)
 ```
 
 - Test framework: Jest + `ts-jest`
-- Only `app.controller.spec.ts` exists currently; the suite is sparse
-- E2E config: `test/jest-e2e.json`; uses Supertest against the full `AppModule`
+- E2E config: `test/jest-e2e.json`; uses Supertest against the full `AppModule` with `/api` global prefix
+
+### Web Unit Tests
+
+```bash
+cd apps/web
+npm run test           # node --test tests/*.test.mjs (28 unit tests)
+```
 
 ### AI Engine Tests
 
 ```bash
 cd apps/ai-engine
-pytest tests/
+python -m unittest discover -s tests
 ```
 
-- Minimal pytest suite in `tests/test_main.py`
-
-### Web / AI Engine Integration — No automated tests configured
+- Unittest suite in `tests/` (144 unit/safety tests with mocked native ML runtimes when GPU libs are absent)
 
 ---
 
@@ -443,9 +452,9 @@ pytest tests/
 
 2. **Refresh Tokens** — stored as bcrypt hashes in the `RefreshToken` table. The raw token is returned to the client only once. On use the token is rotated (old deleted, new issued).
 
-3. **First Admin Account** — run `npx ts-node prisma/seed.ts` once to create `admin@madadvision.ai` / `Admin@12345`. **Change the password immediately after first login.** The seed is idempotent.
+3. **First Admin Account** — run `SEED_ADMIN_PASSWORD="<strong-password>" npx ts-node prisma/seed.ts` once to seed `admin@madadvision.ai`. **Never use weak default credentials in production.** The seed is idempotent.
 
-4. **CORS** — `CORS_ORIGIN` in `.env` must list exact origins in production (comma-separated). When set to `*` (dev), the backend reflects the request origin so credentials still work with browsers.
+4. **CORS** — `CORS_ORIGIN` in `.env` must list exact comma-separated origins in production (`NODE_ENV=production` rejects wildcard `*`).
 
 5. **Rate Limiting** — 100 req / 60 s per IP globally. Auth endpoints may need stricter per-route limits for production hardening.
 
@@ -493,10 +502,10 @@ The `packages/types` package is consumed via `file:` protocol. After editing `pa
 
 ## Known Limitations / Remaining Work
 
-- **SMTP not configured** — email flows (password reset, admin invitations) are disabled until `SMTP_*` vars are filled in `.env`
-- **SSL/HTTPS** — production deployment requires SSL certificates configured in the nginx `docker/nginx/nginx.conf`
-- **MinIO not wired in code** — storage falls back to local filesystem (`STORAGE_PATH`). Wire `S3_*` env vars and update `StorageModule` to use S3 for production
-- **Recording purge** — `RecordingService.purgeOldClips()` is implemented but not yet scheduled via a NestJS cron job
-- **PPE accuracy** — the heuristic PPE detector (`safety_analyzer.py`) achieves ~70% accuracy. Train a custom YOLOv8 model on a PPE dataset for production accuracy
-- **Web / Mobile test coverage** — no automated tests for the web app
+- **SMTP not configured by default** — email flows (password reset, admin invitations) require `SMTP_*` env vars to dispatch external mail
+- **SSL/HTTPS** — production TLS requires certificate/key secrets mounted via `compose.production.yml` (`TLS_CERT_PATH` / `TLS_KEY_PATH`) for `docker/nginx/production.conf`
+- **Object Storage (MinIO / S3)** — `StorageService` supports S3/MinIO via `S3_*` env vars and falls back to signed local snapshot URLs (`STORAGE_PATH`) when unconfigured
+- **Recording purge** — `RecordingService.purgeOldClips()` runs on a daily `@Cron` schedule using `RECORDING_RETENTION_DAYS` (default `7`)
+- **PPE accuracy** — the heuristic PPE detector (`safety_analyzer.py`) relies on color/keypoint heuristics; train a custom YOLOv8 model on a PPE dataset for production accuracy
+- **Web route auth** — handled by `apps/web/src/proxy.ts` (`proxy()`); there is no legacy `middleware.ts`
 - **No mobile app** — the `apps/mobile` workspace mentioned in older documentation does not exist in this repository

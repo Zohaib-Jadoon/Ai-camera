@@ -3,7 +3,7 @@
 import { useState } from 'react';
 import Link from 'next/link';
 import Image from 'next/image';
-import { usePathname } from 'next/navigation';
+import { usePathname, useRouter } from 'next/navigation';
 import {
   LayoutDashboard,
   Video,
@@ -84,6 +84,7 @@ export function canSee(itemRole: UserRole | undefined, userRole: UserRole): bool
 
 export default function Sidebar() {
   const pathname = usePathname();
+  const router = useRouter();
   const [collapsed, setCollapsed] = useState(false);
   const user = useAuthStore((s) => s.user);
   const engineHealth = usePeopleQuery<{ status: string }>('/system/ai-status', !!user, 15000);
@@ -94,7 +95,7 @@ export default function Sidebar() {
   const handleLogout = async () => {
     await performLogout();
     if (typeof window !== 'undefined') {
-      window.location.href = '/login';
+      router.replace('/login');
     }
   };
 

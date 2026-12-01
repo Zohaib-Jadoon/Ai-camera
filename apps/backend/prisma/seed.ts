@@ -21,13 +21,13 @@ async function main() {
   if (!initialPassword || initialPassword.length < 16 || Buffer.byteLength(initialPassword, 'utf8') > 72) {
     throw new Error('Set SEED_ADMIN_PASSWORD to a unique password of at least 16 characters and at most 72 UTF-8 bytes');
   }
-  const password = await bcrypt.hash(initialPassword, 12);
+  const passwordHash = await bcrypt.hash(initialPassword, 12);
 
   const admin = await prisma.user.create({
     data: {
       name: 'Admin',
       email,
-      password,
+      password: passwordHash,
       role: 'ADMIN',
       isActive: true,
     },

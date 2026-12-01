@@ -51,11 +51,10 @@ export class UsersController {
   @Roles(Role.ADMIN)
   @ApiOperation({ summary: 'Invite / create a user (ADMIN only)' })
   invite(@Body() dto: InviteUserDto): Promise<SafeUser> {
-    const password = dto.password ?? crypto.randomBytes(32).toString('hex');
     return this.usersService.create({
       name: dto.name,
       email: dto.email,
-      password,
+      password: dto.password ?? crypto.randomBytes(32).toString('hex'),
       role: dto.role ?? Role.VIEWER,
     });
   }

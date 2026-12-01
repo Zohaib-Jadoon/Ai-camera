@@ -3,8 +3,8 @@
   "version": "1.0.0",
   "private": true,
   "scripts": {
-    "dev": ".venv\\Scripts\\python -X utf8 -m src.launcher --reload",
-    "start": ".venv\\Scripts\\python -X utf8 -m src.launcher",
+    "dev": "node -e \"const fs=require('fs'),cp=require('child_process');const p=['.venv/Scripts/python.exe','.venv/bin/python','python3','python'].find(c=>!c.includes('/')||fs.existsSync(c))||'python';const r=cp.spawnSync(p,['-X','utf8','-m','src.launcher','--reload'],{stdio:'inherit'});process.exit(r.status??1)\"",
+    "start": "node -e \"const fs=require('fs'),cp=require('child_process');const p=['.venv/Scripts/python.exe','.venv/bin/python','python3','python'].find(c=>!c.includes('/')||fs.existsSync(c))||'python';const r=cp.spawnSync(p,['-X','utf8','-m','src.launcher'],{stdio:'inherit'});process.exit(r.status??1)\"",
     "lint": "echo \"No JS linting for Python project\""
   }
 }

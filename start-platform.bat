@@ -29,7 +29,7 @@ echo ==============================================================
 echo            LAUNCHING SERVICES INSTANTLY (QUICK START)
 echo ==============================================================
 echo [*] Spawning Node Dev Server (Backend + Frontend Next.js)...
-start "Madad Vision AI - Web & Backend Services" cmd /k "npm run dev"
+start "Madad Vision AI - Web & Backend Services" cmd /k "npm run dev --workspace=backend --workspace=web"
 
 echo [*] Spawning Python AI Engine Server...
 start "Madad Vision AI - Python AI Engine" cmd /k "cd apps\ai-engine && .venv\Scripts\python.exe -X utf8 -m src.launcher --reload"

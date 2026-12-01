@@ -49,14 +49,15 @@ Madad Vision AI is structured as a decoupled, single-repository npm workspaces m
 ```
 madad-vision-ai/                   (Root Workspace)
 ├── package.json                   # Monorepo configuration and workspace links
-├── docker-compose.yml             # Local orchestrator for standard containers
-├── docker/                        # Custom container Dockerfiles and Nginx configs
+│   ├── docker-compose.yml         # Local orchestrator for standard containers
+│   ├── compose.production.yml     # Hardened production stack (TLS, secrets, healthchecks)
+│   └── docker/                    # Nginx configs and secret loader
 ├── packages/
 │   └── types/                     # Shared TypeScript interface definitions
 └── apps/
-    ├── web/                       # Next.js 16 (React 19) client dashboard interface
+    ├── web/                       # Next.js 16 (React 19) client dashboard interface (src/proxy.ts)
     ├── backend/                   # NestJS 11 + Prisma 6 PostgreSQL backend engine
-    └── ai-engine/                 # Python 3.11 asynchronous stream processing engine
+    └── ai-engine/                 # Python 3.12+ asynchronous stream processing engine (`src.launcher`)
 ```
 
 ### Decoupled Service Isolation:
@@ -99,10 +100,10 @@ The platform is built as a zero-trust, high-throughput distributed system:
 
 To support B2B corporate compliance, the platform includes the following built-in security features:
 
-1. **Database-Level RTSP Encryption at Rest**: Camera streaming URLs containing plain-text credentials are encrypted using AES-256-CBC using keys derived from the server's environment `JWT_SECRET`.
+1. **Database-Level RTSP Encryption at Rest**: Camera streaming URLs containing plain-text credentials are encrypted using AES-256-GCM using dedicated versioned keys from `CAMERA_ENCRYPTION_KEY`.
 2. **Granular Role-Based Access Control (RBAC)**: Enforces NestJS RolesGuard across all routes. Low-level `VIEWER` logins are restricted to read-only views, while sensitive actions (downloading clips, exporting incident reports, face enrollment) are locked to `ADMIN` and `SECURITY_OPERATOR` accounts.
-3. **Dynamic Username Redaction**: Real-time REST endpoints automatically redact plain-text passwords and credentials (`***:***`) from camera RTSP URLs for `VIEWER` users.
-4. **Anti-Path-Traversal Protections**: served camera snapshot controllers restrict paths to strict regular expressions (`/^[a-zA-Z0-9_-]+$/` for camera ID and `/^[a-zA-Z0-9_.-]+$/` for filename), explicitly rejecting relative path indicators (`..`, `/`, `\`) to block illegal directory reading.
+3. **Dynamic Username Redaction**: Real-time REST endpoints automatically redact plain-text passwords and credentials (`***:***`) from camera RTSP URLs from browser/API payloads.
+4. **Anti-Path-Traversal & Signed Snapshot URLs**: Snapshot routes validate strict path segments (`/^[a-zA-Z0-9_-]{1,128}$/` and filename checks) plus short-lived HMAC signatures (`sig` + `exp`) backed by either S3/MinIO or `STORAGE_PATH`.
 5. **Zero-Trust WebSocket Authentication**: Locks the EventsGateway. All incoming AI Engine payloads are verified against the authenticated internal socket list; any unauthorized spoofing attempts are dropped instantly.
 
 ---
@@ -132,10 +133,12 @@ docker-compose up --build
 
 ### Standard Environment Checklist (`apps/backend/.env`):
 - `DATABASE_URL` — PostgreSQL connection string.
-- `JWT_SECRET` — Cryptographically secure token signing key.
+- `JWT_SECRET` / `JWT_REFRESH_SECRET` — Cryptographically secure token signing keys.
+- `CAMERA_ENCRYPTION_KEY` — Dedicated AES-256-GCM camera RTSP encryption key.
 - `AI_ENGINE_KEY` — Shared internal handshake token (must match the engine environment).
+- `SEED_ADMIN_PASSWORD` — Initial admin password when running `npx ts-node prisma/seed.ts`.
 
-This script automatically handles schema migrations, triggers admin database seeding, boots the Valkey cache container, mounts local snapshot storage directories, and runs the reverse proxy.
+Run migrations and seed safely in Docker/Postgres environments, then launch `docker compose up --build` (or `compose.production.yml` with TLS/secret files). The stack starts PostgreSQL, Valkey cache, NestJS backend, Python AI Engine (`python -X utf8 -m src.launcher`), Next.js web frontend, MinIO, and Nginx reverse proxy.
 
 ---
 
