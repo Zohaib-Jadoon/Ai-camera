@@ -50,10 +50,18 @@ import * as Joi from 'joi';
         JWT_SECRET: Joi.string().min(16).required(),
         JWT_REFRESH_SECRET: Joi.string().min(16).required(),
         AI_ENGINE_KEY: Joi.string().min(8).required(),
-        CAMERA_ENCRYPTION_KEY: Joi.string().pattern(/^[a-fA-F0-9]{64}$/).required(),
-        CAMERA_ENCRYPTION_KEY_ID: Joi.string().pattern(/^[a-zA-Z0-9_-]{1,40}$/).default('primary'),
-        ALLOW_LEGACY_CAMERA_CREDENTIALS: Joi.string().valid('true', 'false').default('true'),
-        ALLOW_SELF_REGISTRATION: Joi.string().valid('true', 'false').default('false'),
+        CAMERA_ENCRYPTION_KEY: Joi.string()
+          .pattern(/^[a-fA-F0-9]{64}$/)
+          .required(),
+        CAMERA_ENCRYPTION_KEY_ID: Joi.string()
+          .pattern(/^[a-zA-Z0-9_-]{1,40}$/)
+          .default('primary'),
+        ALLOW_LEGACY_CAMERA_CREDENTIALS: Joi.string()
+          .valid('true', 'false')
+          .default('true'),
+        ALLOW_SELF_REGISTRATION: Joi.string()
+          .valid('true', 'false')
+          .default('false'),
         JWT_EXPIRES_IN: Joi.string().optional(),
         JWT_EXPIRY: Joi.string().optional(),
         JWT_REFRESH_EXPIRY: Joi.string().default('7d'),

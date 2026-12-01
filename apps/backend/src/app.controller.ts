@@ -20,7 +20,9 @@ export class AppController {
    */
   @Get('health')
   @Public()
-  @ApiOperation({ summary: 'Health check — returns ok if the server is running' })
+  @ApiOperation({
+    summary: 'Health check — returns ok if the server is running',
+  })
   health() {
     return {
       status: 'ok',
