@@ -1,4 +1,4 @@
-python-socketio>=5.11.4
+python-socketio[asyncio_client]>=5.11.4
 python-dotenv>=1.0.0
 opencv-python-headless>=4.10.0
 numpy>=1.26.4,<3
@@ -9,6 +9,7 @@ onnxruntime>=1.18.0
 scikit-learn>=1.5.1
 scipy>=1.13.0
 insightface>=0.7.3
+Pillow>=10.0.0
 
 # ── Optional: Advanced AI features ──────────────────────────────────
 # Uncomment the features you want to enable:
@@ -16,4 +17,3 @@ insightface>=0.7.3
 # torch>=2.2.0            # Cross-Camera ReID + CLIP search
 # torchvision>=0.17.0     # ReID appearance embeddings (ResNet-18)
 # openai-clip             # Natural language video search (CLIP)
-# Pillow>=10.0.0          # Image processing for CLIP/ReID

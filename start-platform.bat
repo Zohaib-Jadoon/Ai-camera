@@ -32,7 +32,7 @@ echo [*] Spawning Node Dev Server (Backend + Frontend Next.js)...
 start "Madad Vision AI - Web & Backend Services" cmd /k "npm run dev"
 
 echo [*] Spawning Python AI Engine Server...
-start "Madad Vision AI - Python AI Engine" cmd /k "cd apps\ai-engine && .venv\Scripts\activate && uvicorn src.main:app --reload --host 0.0.0.0 --port 8000"
+start "Madad Vision AI - Python AI Engine" cmd /k "cd apps\ai-engine && .venv\Scripts\python.exe -X utf8 -m src.launcher --reload"
 
 echo.
 echo ==============================================================
@@ -69,7 +69,7 @@ echo [OK] Node.js is installed.
 :: Check Python
 where python >nul 2>nul
 if %errorlevel% neq 0 (
-    echo [ERROR] Python is not installed! Please install Python 3.11 first.
+    echo [ERROR] Python is not installed! Please install Python 3.11+ first.
     pause
     goto MENU
 )
