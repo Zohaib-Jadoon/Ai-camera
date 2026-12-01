@@ -63,6 +63,8 @@ export interface Person {
   photo_url?: string;
   alert_message?: string;
   alert_enabled?: boolean;
+  faceEmbeddings?: { id: string }[];
+  _count?: { faceEmbeddings?: number };
   createdAt?: string;
 }
 
@@ -420,7 +422,7 @@ export interface AppSettings {
   aiEngineUrl?: string;
   cacheUrl?: string;
   snapshotVolume?: string;
-  [key: string]: unknown;
+  [key: string]: string | number | boolean | undefined;
 }
 
 export function useSettings() {

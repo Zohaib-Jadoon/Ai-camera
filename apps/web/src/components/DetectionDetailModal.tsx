@@ -21,6 +21,7 @@ export default function DetectionDetailModal({ detection, open, onClose }: Detec
         </DialogHeader>
         <div className="space-y-4">
           {detection.snapshot_url ? (
+            // eslint-disable-next-line @next/next/no-img-element
             <img src={detection.snapshot_url} alt="Snapshot" className="w-full h-48 object-cover rounded-lg border border-slate-800" />
           ) : (
             <div className="w-full h-48 bg-slate-900 rounded-lg flex items-center justify-center border border-slate-800">

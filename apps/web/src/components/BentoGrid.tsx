@@ -1,6 +1,6 @@
 'use client';
 
-import { Shield, Eye, Car, Siren, Fingerprint, Flame, Activity, Lock, Users, Radio, Crosshair, Check } from 'lucide-react';
+import { Car, Siren, Fingerprint, Flame, Lock, Crosshair } from 'lucide-react';
 
 const BENTO_ITEMS = [
   {

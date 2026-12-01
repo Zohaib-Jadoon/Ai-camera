@@ -1,21 +1,20 @@
 'use client';
 
-import { useEffect, useState, useRef, useCallback } from 'react';
-import { io, Socket } from 'socket.io-client';
-import {
-  Car, Zap, ArrowLeftRight, TrendingUp, TrendingDown,
-  Minus, AlertTriangle, Gauge, Timer, MapPin,
-} from 'lucide-react';
+import { useEffect, useState, useCallback } from 'react';
+import { Car, Zap, ArrowLeftRight, Gauge } from 'lucide-react';
+import { getSocket } from '@/lib/socket';
 
-const WS_URL = process.env.NEXT_PUBLIC_WS_URL || 'http://localhost:3001';
-
-function getToken(): string | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const raw = localStorage.getItem('auth-storage');
-    if (!raw) return null;
-    return JSON.parse(raw)?.state?.token ?? null;
-  } catch { return null; }
+interface TrafficEventData {
+  camera_id?: string;
+  object_type?: string;
+  alertType?: string;
+  timestamp?: string;
+  plate_text?: string;
+  speed_kmh?: number;
+  vehicle_count?: number;
+  level?: string;
+  zone_name?: string;
+  line_name?: string;
 }
 
 interface TrafficEvent {
@@ -23,15 +22,14 @@ interface TrafficEvent {
   type: 'congestion' | 'speed' | 'wrong_way' | 'plate';
   camera_id: string;
   timestamp: string;
-  data: Record<string, any>;
+  data: TrafficEventData;
 }
 
 export default function TrafficPage() {
   const [events, setEvents] = useState<TrafficEvent[]>([]);
   const [stats, setStats] = useState({ congestion: 0, speed: 0, wrongWay: 0, plates: 0 });
-  const socketRef = useRef<Socket | null>(null);
 
-  const addEvent = useCallback((type: TrafficEvent['type'], payload: any) => {
+  const addEvent = useCallback((type: TrafficEvent['type'], payload: TrafficEventData) => {
     const evt: TrafficEvent = {
       id: `${type}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       type,
@@ -39,8 +37,8 @@ export default function TrafficPage() {
       timestamp: payload.timestamp || new Date().toISOString(),
       data: payload,
     };
-    setEvents(prev => [evt, ...prev].slice(0, 100));
-    setStats(prev => ({
+    setEvents((prev) => [evt, ...prev].slice(0, 100));
+    setStats((prev) => ({
       ...prev,
       congestion: prev.congestion + (type === 'congestion' ? 1 : 0),
       speed: prev.speed + (type === 'speed' ? 1 : 0),
@@ -50,22 +48,24 @@ export default function TrafficPage() {
   }, []);
 
   useEffect(() => {
-    const token = getToken();
-    const socket = io(WS_URL, {
-      transports: ['websocket', 'polling'],
-      auth: token ? { token } : undefined,
-    });
-    socketRef.current = socket;
+    const socket = getSocket();
 
-    socket.on('alert', (p: any) => {
+    const onAlert = (p: TrafficEventData) => {
       const t = (p.object_type || p.alertType || '').toUpperCase();
       if (t.includes('CONGESTION')) addEvent('congestion', p);
       else if (t.includes('SPEED')) addEvent('speed', p);
       else if (t.includes('WRONG_WAY')) addEvent('wrong_way', p);
-    });
-    socket.on('plate_detected', (p: any) => addEvent('plate', p));
+    };
 
-    return () => { socket.disconnect(); socketRef.current = null; };
+    const onPlate = (p: TrafficEventData) => addEvent('plate', p);
+
+    socket.on('alert', onAlert);
+    socket.on('plate_detected', onPlate);
+
+    return () => {
+      socket.off('alert', onAlert);
+      socket.off('plate_detected', onPlate);
+    };
   }, [addEvent]);
 
   const typeConfig: Record<string, { icon: React.ReactNode; label: string; color: string; bg: string }> = {
@@ -82,7 +82,6 @@ export default function TrafficPage() {
         <p className="text-sm text-slate-400 mt-1">Real-time traffic monitoring, speed enforcement, LPR, and wrong-way detection</p>
       </div>
 
-      {/* Stats Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {[
           { label: 'Congestion Alerts', value: stats.congestion, icon: <Car className="w-5 h-5 text-yellow-400" />, color: 'from-yellow-500/20 to-yellow-500/5 border-yellow-500/20' },
@@ -102,7 +101,6 @@ export default function TrafficPage() {
         ))}
       </div>
 
-      {/* Live Event Feed */}
       <div className="bg-slate-900/50 border border-slate-800/60 rounded-xl overflow-hidden">
         <div className="px-5 py-4 border-b border-slate-800/60 flex items-center justify-between">
           <h2 className="text-base font-semibold text-white">Live Traffic Events</h2>
@@ -136,12 +134,12 @@ export default function TrafficPage() {
                             {evt.data.plate_text}
                           </span>
                         )}
-                        {evt.data.speed_kmh && (
+                        {evt.data.speed_kmh != null && (
                           <span className="px-2 py-0.5 bg-orange-500/20 text-orange-300 rounded text-xs font-mono">
                             {evt.data.speed_kmh} km/h
                           </span>
                         )}
-                        {evt.data.vehicle_count && (
+                        {evt.data.vehicle_count != null && (
                           <span className="px-2 py-0.5 bg-yellow-500/20 text-yellow-300 rounded text-xs">
                             {evt.data.vehicle_count} vehicles
                           </span>

@@ -5,14 +5,12 @@ import { isFireType, corroboratedFire } from '@/lib/fire-alert';
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
 import {
-  Settings, Maximize2, Minimize2, Scan,
+  Maximize2, Minimize2, Scan,
   ShieldAlert, Info, WifiOff, Volume2, VolumeX,
   RotateCcw, ZoomIn, Camera, Loader2, Download, Eye, Layers,
-  LayoutGrid, Grid
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
-import { motion, AnimatePresence, Variants } from 'framer-motion';
-import { useCameras, useDetections } from '@/hooks/use-api';
+import { useCameras, useDetections, type Detection } from '@/hooks/use-api';
 import { useQueryClient } from '@tanstack/react-query';
 import { getSocket } from '@/lib/socket';
 import EngineHealthBanner from '@/components/EngineHealthBanner';
@@ -27,10 +25,26 @@ const TYPE_COLORS: Record<string, string> = {
   animal: 'text-emerald-400 bg-emerald-400/20 border-emerald-400/30',
 };
 
-const containerVariants: Variants = {
-  hidden: { opacity: 0 },
-  visible: { opacity: 1 },
-};
+interface LiveSocketPayload {
+  id?: string;
+  detection_id?: string;
+  camera_id?: string;
+  object_type?: string;
+  alert_type?: string;
+  event_type?: string;
+  level?: string;
+  zone_name?: string;
+  vehicle_count?: number;
+  confidence?: number;
+  timestamp?: string;
+  message?: string;
+  weapon_verified?: boolean;
+  verification?: { method?: string; frames?: number; duration_ms?: number };
+  fire_verified?: boolean;
+  fire_verification?: { method?: string; frames?: number; duration_ms?: number; changes?: number };
+}
+
+let sharedSirenCtx: AudioContext | null = null;
 
 function CameraFeed({
   cameraId,
@@ -48,12 +62,19 @@ function CameraFeed({
   onFrameUpdate?: (cameraId: string, dataUrl: string) => void;
 }) {
   const imgRef = useRef<HTMLImageElement>(null);
-  const [hasFrame, setHasFrame] = useState(false);
+  const streamKey = `${cameraId}:${isOnline ? 1 : 0}:${refreshTrigger}`;
+  const [feedState, setFeedState] = useState<{ key: string; hasFrame: boolean; fps: number; stalled: boolean }>({
+    key: '',
+    hasFrame: false,
+    fps: 0,
+    stalled: false,
+  });
+  const hasFrame = feedState.key === streamKey ? feedState.hasFrame : false;
+  const fps = feedState.key === streamKey ? feedState.fps : 0;
+  const stalled = feedState.key === streamKey ? feedState.stalled : false;
   const hasFrameRef = useRef(false);
-  const [fps, setFps] = useState<number>(0);
-  const [stalled, setStalled] = useState(false);
   const frameCountRef = useRef<number>(0);
-  const lastFpsCalcRef = useRef<number>(Date.now());
+  const lastFpsCalcRef = useRef<number>(0);
   const onFrameUpdateRef = useRef(onFrameUpdate);
 
   useEffect(() => {
@@ -61,16 +82,11 @@ function CameraFeed({
   }, [onFrameUpdate]);
 
   useEffect(() => {
-    setHasFrame(false);
     hasFrameRef.current = false;
-    setFps(0);
-    setStalled(false);
     frameCountRef.current = 0;
     lastFpsCalcRef.current = performance.now();
     if (imgRef.current) imgRef.current.removeAttribute('src');
     if (!isOnline) {
-      setHasFrame(false);
-      hasFrameRef.current = false;
       return;
     }
 
@@ -80,8 +96,7 @@ function CameraFeed({
     let lastReceivedAt = performance.now();
 
     const markDisconnected = () => {
-      setStalled(true);
-      setFps(0);
+      setFeedState({ key: streamKey, hasFrame: hasFrameRef.current, fps: 0, stalled: true });
       pendingFrame = null;
       if (renderRequest !== null) cancelAnimationFrame(renderRequest);
       renderRequest = null;
@@ -99,8 +114,7 @@ function CameraFeed({
 
     const healthTimer = window.setInterval(() => {
       if (performance.now() - lastReceivedAt > 5000) {
-        setStalled(true);
-        setFps(0);
+        setFeedState({ key: streamKey, hasFrame: hasFrameRef.current, fps: 0, stalled: true });
       }
     }, 1000);
 
@@ -110,23 +124,25 @@ function CameraFeed({
       imgRef.current.src = pendingFrame;
       pendingFrame = null;
       frameCountRef.current += 1;
-      if (!hasFrameRef.current) {
+      const firstFrame = !hasFrameRef.current;
+      if (firstFrame) {
         hasFrameRef.current = true;
-        setHasFrame(true);
       }
       const now = performance.now();
       const elapsed = now - lastFpsCalcRef.current;
       if (elapsed >= 1000) {
-        setFps(Math.round(frameCountRef.current * 1000 / elapsed));
+        const nextFps = Math.round((frameCountRef.current * 1000) / elapsed);
         frameCountRef.current = 0;
         lastFpsCalcRef.current = now;
+        setFeedState({ key: streamKey, hasFrame: true, fps: nextFps, stalled: false });
+      } else if (firstFrame) {
+        setFeedState((prev) => ({ key: streamKey, hasFrame: true, fps: prev.key === streamKey ? prev.fps : 0, stalled: false }));
       }
     };
 
     const onFrame = (payload: { camera_id: string; data: string }) => {
       if (payload.camera_id !== cameraId) return;
       lastReceivedAt = performance.now();
-      setStalled(false);
       pendingFrame = `data:image/jpeg;base64,${payload.data}`;
       if (renderRequest === null) renderRequest = requestAnimationFrame(renderLatestFrame);
     };
@@ -141,7 +157,7 @@ function CameraFeed({
       window.clearInterval(healthTimer);
       if (renderRequest !== null) cancelAnimationFrame(renderRequest);
     };
-  }, [cameraId, isOnline, refreshTrigger]);
+  }, [cameraId, isOnline, refreshTrigger, streamKey]);
 
   if (!isOnline) {
     return (
@@ -213,16 +229,44 @@ export default function LiveMonitoring() {
 
   const { data: rawCameras = [], isLoading: camsLoading } = useCameras();
   const { data: initialEvents = [] } = useDetections(30);
-  const [liveEvents, setLiveEvents] = useState<any[]>([]);
+  const [socketEvents, setSocketEvents] = useState<Detection[]>([]);
   const [liveCamCounts, setLiveCamCounts] = useState<Record<string, number>>({});
+  const camerasRef = useRef(rawCameras);
 
-  // Play urgent multi-burst emergency siren
+  useEffect(() => {
+    camerasRef.current = rawCameras;
+  }, [rawCameras]);
+
+  const liveEvents = useMemo(() => {
+    const seen = new Set<string>();
+    const merged: Detection[] = [];
+    for (const ev of [...socketEvents, ...initialEvents]) {
+      if (ev && ev.id) {
+        if (!seen.has(ev.id)) {
+          seen.add(ev.id);
+          merged.push(ev);
+        }
+      } else if (ev) {
+        merged.push(ev);
+      }
+    }
+    return merged.slice(0, 50);
+  }, [socketEvents, initialEvents]);
+
   const playThreatSiren = useCallback(() => {
     if (typeof window === 'undefined') return;
     try {
-      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) return;
-      const ctx = new AudioCtx();
+      if (!sharedSirenCtx || sharedSirenCtx.state === 'closed') {
+        sharedSirenCtx = new AudioCtx();
+      }
+      const ctx = sharedSirenCtx;
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
       [0, 0.55, 1.1].forEach((startOffset) => {
         const osc = ctx.createOscillator();
         const gain = ctx.createGain();
@@ -239,7 +283,9 @@ export default function LiveMonitoring() {
         osc.start(ctx.currentTime + startOffset);
         osc.stop(ctx.currentTime + startOffset + 0.5);
       });
-    } catch {}
+    } catch {
+      // Ignore browser audio restriction
+    }
   }, []);
 
   const clearThreat = useCallback((camId: string) => {
@@ -263,27 +309,7 @@ export default function LiveMonitoring() {
   }, [muted, playThreatSiren, clearThreat]);
 
   useEffect(() => {
-    if (initialEvents && initialEvents.length > 0) {
-      setLiveEvents(prev => {
-        const seen = new Set<string>();
-        const merged: any[] = [];
-        for (const ev of [...prev, ...initialEvents]) {
-          if (ev && ev.id) {
-            if (!seen.has(ev.id)) {
-              seen.add(ev.id);
-              merged.push(ev);
-            }
-          } else if (ev) {
-            merged.push(ev);
-          }
-        }
-        return merged.slice(0, 50);
-      });
-    }
-  }, [initialEvents]);
-
-  // Real-time camera status and threat alert WebSocket listeners
-  useEffect(() => {
+    const timers = threatTimers.current;
     const socket = getSocket();
 
     const statusHandler = (payload: { camera_id: string; status: string }) => {
@@ -295,7 +321,7 @@ export default function LiveMonitoring() {
       });
     };
 
-    const alertHandler = (payload: any) => {
+    const alertHandler = (payload: LiveSocketPayload) => {
       if ((isFireType(payload.object_type) || isFireType(payload.alert_type)) && !corroboratedFire(payload)) return;
       const objType = (payload.object_type || payload.alert_type || '').toUpperCase();
       if (isWeaponType(objType) && !corroboratedWeapon(payload)) return;
@@ -312,7 +338,7 @@ export default function LiveMonitoring() {
       }
     };
 
-    const threatHandler = (payload: any) => {
+    const threatHandler = (payload: LiveSocketPayload) => {
       if ((isFireType(payload.object_type) || isFireType(payload.alert_type)) && !corroboratedFire(payload)) return;
       const objType = (payload.object_type || payload.alert_type || '').toUpperCase();
       if (isWeaponType(objType) && !corroboratedWeapon(payload)) return;
@@ -320,44 +346,48 @@ export default function LiveMonitoring() {
       const isWeapon = isWeaponType(objType);
       const displayLabel = isFire ? 'FIRE' : (isWeapon ? 'WEAPON' : objType);
       const message = isWeapon ? 'Possible weapon — human review required' : isFire ? 'Possible fire / smoke — human review required' : (payload.message || `⚠️ CRITICAL: ${objType} DETECTED`);
-      triggerThreat(payload.camera_id, displayLabel, message);
+      if (payload.camera_id) triggerThreat(payload.camera_id, displayLabel, message);
     };
 
-    const congestionHandler = (payload: any) => {
+    const congestionHandler = (payload: LiveSocketPayload) => {
+      if (!payload.camera_id) return;
       const level = (payload.level || 'HEAVY').toUpperCase();
       triggerThreat(payload.camera_id, `CONGESTION_${level}`, `⚠️ TRAFFIC CONGESTION: ${payload.zone_name || 'Zone'} (${payload.vehicle_count || 0} vehicles)`);
     };
 
-    const intrusionHandler = (payload: any) => {
+    const intrusionHandler = (payload: LiveSocketPayload) => {
+      if (!payload.camera_id) return;
       triggerThreat(payload.camera_id, 'INTRUSION', `⚠️ ZONE INTRUSION: ${payload.zone_name || 'Zone'} by ${payload.object_type || 'object'}`);
     };
 
-    const safetyHandler = (payload: any) => {
+    const safetyHandler = (payload: LiveSocketPayload) => {
+      if (!payload.camera_id) return;
       const evtType = (payload.event_type || 'SAFETY_VIOLATION').toUpperCase();
       triggerThreat(payload.camera_id, evtType, `⚠️ SAFETY EVENT: ${evtType}`);
     };
 
-    const handleIncomingDetection = (payload: any) => {
+    const handleIncomingDetection = (payload: LiveSocketPayload) => {
       if (!payload) return;
       if ((isFireType(payload.object_type) || isFireType(payload.alert_type)) && !corroboratedFire(payload)) return;
-      const camId = payload.camera_id;
+      const camId = payload.camera_id || '';
       let objType = (payload.object_type || payload.alert_type || 'object').toLowerCase();
       const isWeapon = isWeaponType(objType);
       if (isWeapon && !corroboratedWeapon(payload)) return;
       if (isWeapon) {
         objType = 'weapon';
       }
-      const newEv = {
+      const camMatch = camerasRef.current.find((c) => c.id === camId);
+      const newEv: Detection = {
         id: payload.detection_id || payload.id || `live-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         camera_id: camId,
-        camera: rawCameras.find(c => c.id === camId) || { name: camId?.slice(0, 8) || 'Camera' },
+        camera: camMatch ? { name: camMatch.name, location: camMatch.location } : { name: camId?.slice(0, 8) || 'Camera' },
         object_type: objType,
         confidence: payload.confidence ?? 0.85,
         timestamp: payload.timestamp || new Date().toISOString(),
       };
 
-      setLiveEvents(prev => {
-        const filtered = prev.filter(e => e.id !== newEv.id);
+      setSocketEvents((prev) => {
+        const filtered = prev.filter((e) => e.id !== newEv.id);
         return [newEv, ...filtered].slice(0, 50);
       });
       if (camId) {
@@ -368,12 +398,12 @@ export default function LiveMonitoring() {
       }
     };
 
-    const onAlert = (payload: any) => {
+    const onAlert = (payload: LiveSocketPayload) => {
       alertHandler(payload);
       handleIncomingDetection(payload);
     };
 
-    const onThreatAlert = (payload: any) => {
+    const onThreatAlert = (payload: LiveSocketPayload) => {
       threatHandler(payload);
       handleIncomingDetection(payload);
     };
@@ -394,9 +424,9 @@ export default function LiveMonitoring() {
       socket.off('congestion', congestionHandler);
       socket.off('intrusion', intrusionHandler);
       socket.off('safety_event', safetyHandler);
-      Object.values(threatTimers.current).forEach(clearTimeout);
+      Object.values(timers).forEach(clearTimeout);
     };
-  }, [qc, muted, playThreatSiren, clearThreat, triggerThreat, rawCameras]);
+  }, [qc, clearThreat, triggerThreat]);
 
   // IMMUTABLE CAMERA SORTING: Guarantees cameras NEVER swap positions or move when alerts occur
   const cameras = useMemo(() => {
@@ -412,12 +442,7 @@ export default function LiveMonitoring() {
     });
   }, [rawCameras]);
 
-  // Set default selected camera
-  useEffect(() => {
-    if (cameras.length > 0 && !selectedCam) {
-      setSelectedCam(cameras[0].id);
-    }
-  }, [cameras, selectedCam]);
+  const activeSelectedCam = selectedCam ?? cameras[0]?.id ?? null;
 
   const gridClass = {
     'auto': cameras.length <= 1
@@ -434,7 +459,7 @@ export default function LiveMonitoring() {
   };
 
   const detectionsByCam = useMemo(() => {
-    return (initialEvents as any[]).reduce<Record<string, number>>((acc, ev) => {
+    return initialEvents.reduce<Record<string, number>>((acc, ev) => {
       if (ev.camera_id) {
         acc[ev.camera_id] = (acc[ev.camera_id] ?? 0) + 1;
       }
@@ -491,11 +516,11 @@ export default function LiveMonitoring() {
 
   const displayedCameras = useMemo(() => {
     if (layout === '1x1') {
-      const found = cameras.find(c => c.id === selectedCam);
+      const found = cameras.find((c) => c.id === activeSelectedCam);
       return found ? [found] : (cameras[0] ? [cameras[0]] : []);
     }
     return cameras;
-  }, [layout, cameras, selectedCam]);
+  }, [layout, cameras, activeSelectedCam]);
 
   return (
     <div className="h-full flex flex-col gap-4">
@@ -511,7 +536,7 @@ export default function LiveMonitoring() {
           </div>
           <p className="text-slate-400 font-medium text-xs sm:text-sm mt-1">
             {camsLoading ? 'Loading cameras...' : `${cameras.filter((c) => c.status === 'ONLINE').length} of ${cameras.length} cameras online`}
-            {layout === '1x1' && selectedCam && (
+            {layout === '1x1' && activeSelectedCam && (
               <span className="ml-2 text-blue-400 font-bold">• Single Focus Mode (Double-click feed to return)</span>
             )}
           </p>

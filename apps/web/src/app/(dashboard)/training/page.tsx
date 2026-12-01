@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import {
   Brain,
   Upload,
@@ -22,13 +22,12 @@ import {
   Info,
   BellRing,
   Tag,
-  HelpCircle,
   FileText,
   AlertTriangle,
   Eye,
-  ShieldCheck,
 } from 'lucide-react';
 import { api } from '@/lib/api';
+import { getApiErrorMessage } from '@/lib/ui-action';
 import { cn } from '@/lib/utils';
 
 interface TrainedModel {
@@ -200,50 +199,63 @@ export default function TrainingPage() {
     setTimeout(() => setToastMessage(null), 4000);
   };
 
-  // Fetch registered models
-  const fetchModels = async () => {
+  const fetchModels = useCallback(async () => {
     try {
       const res = await api.get('/training/models');
       if (Array.isArray(res.data)) {
         setModels(res.data);
       }
-    } catch (err: any) {
-      console.warn('Could not load models from registry:', err?.response?.data?.message || err?.message || err);
+    } catch (err: unknown) {
+      console.warn('Could not load models from registry:', getApiErrorMessage(err, 'Unavailable'));
     }
-  };
+  }, []);
 
-  // Poll training status if a job is in progress
-  const pollStatus = async () => {
+  const pollStatus = useCallback(async () => {
     if (!sopName) return;
     try {
       const res = await api.get(`/training/status/${sopName}`);
       if (res.data) {
         setActiveStatus(res.data);
         if (res.data.status === 'COMPLETED') {
-          fetchModels();
+          void fetchModels();
         }
       }
-    } catch (err) {
+    } catch {
       // Ignored if job doesn't exist yet
     }
-  };
+  }, [sopName, fetchModels]);
 
   useEffect(() => {
-    fetchModels();
+    let cancelled = false;
+    void api
+      .get('/training/models')
+      .then((res) => {
+        if (!cancelled && Array.isArray(res.data)) {
+          setModels(res.data);
+        }
+      })
+      .catch((err: unknown) => {
+        console.warn('Could not load models from registry:', getApiErrorMessage(err, 'Unavailable'));
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
-    let timer: any;
+    let timer: ReturnType<typeof setInterval> | undefined;
     if (
       activeStatus?.status === 'TRAINING' ||
       activeStatus?.status === 'PREPARING' ||
       activeStatus?.status === 'EXTRACTING' ||
       uploading
     ) {
-      timer = setInterval(pollStatus, 2000);
+      timer = setInterval(() => { void pollStatus(); }, 2000);
     }
-    return () => clearInterval(timer);
-  }, [activeStatus?.status, uploading, sopName]);
+    return () => {
+      if (timer) clearInterval(timer);
+    };
+  }, [activeStatus?.status, uploading, pollStatus]);
 
   // Handle preset selection
   const handlePresetSelect = (presetId: string) => {
@@ -324,8 +336,8 @@ export default function TrainingPage() {
       showToast(`Training initiated for SOP: ${sopTitle || sopName}`);
       setActiveStatus(res.data);
       setTimeout(pollStatus, 1500);
-    } catch (err: any) {
-      const msg = err.response?.data?.message || err.message || 'Failed to start training';
+    } catch (err: unknown) {
+      const msg = getApiErrorMessage(err, 'Failed to start training');
       showToast(msg, 'error');
     } finally {
       setUploading(false);
@@ -337,8 +349,8 @@ export default function TrainingPage() {
     try {
       await api.post(`/training/deploy/${modelSop}`);
       showToast(`Model '${modelSop}.pt' successfully deployed to live camera detectors!`);
-    } catch (err: any) {
-      const msg = err.response?.data?.message || err.message || 'Failed to deploy model';
+    } catch (err: unknown) {
+      const msg = getApiErrorMessage(err, 'Failed to deploy model');
       showToast(msg, 'error');
     } finally {
       setDeployingSop(null);

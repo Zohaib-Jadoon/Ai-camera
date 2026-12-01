@@ -4,7 +4,6 @@ import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { api } from '@/lib/api';
 import {
-  Users,
   UserPlus,
   Shield,
   Eye,
@@ -14,11 +13,11 @@ import {
   ToggleRight,
   Search,
   X,
-  Check,
   AlertCircle,
   Mail,
 } from 'lucide-react';
 import { useAuthStore } from '@/store/auth-store';
+import { getApiErrorMessage } from '@/lib/ui-action';
 
 type UserRole = 'ADMIN' | 'SECURITY_OPERATOR' | 'VIEWER';
 
@@ -61,8 +60,8 @@ function InviteModal({ onClose }: { onClose: () => void }) {
       qc.invalidateQueries({ queryKey: ['admin-users'] });
       onClose();
     },
-    onError: (err: any) => {
-      setError(err.response?.data?.message || 'Failed to invite user');
+    onError: (err: unknown) => {
+      setError(getApiErrorMessage(err, 'Failed to invite user'));
     },
   });
 
@@ -283,6 +282,7 @@ export default function UserManagementPage() {
                     <td className="px-6 py-4">
                       <div className="flex items-center gap-3">
                         {user.avatar_url ? (
+                          // eslint-disable-next-line @next/next/no-img-element
                           <img
                             src={user.avatar_url}
                             alt={user.name}

@@ -1,7 +1,7 @@
 'use client';
 
 import { useState } from 'react';
-import { Camera, Cpu, Zap, Siren, ArrowRight, ShieldCheck } from 'lucide-react';
+import { Camera, Cpu, Zap, Siren, ShieldCheck } from 'lucide-react';
 
 const STAGES = [
   {

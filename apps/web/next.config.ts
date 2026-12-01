@@ -1,8 +1,43 @@
-import type { NextConfig } from "next";
+import type { NextConfig } from 'next';
 
 const isDev = process.env.NODE_ENV !== 'production';
+const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001';
+const wsUrl = process.env.NEXT_PUBLIC_WS_URL || apiUrl;
+const wsConnectOrigin = wsUrl.replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:');
 
-// Security headers applied to every response (SEC-2)
+function buildRemotePatterns(): NonNullable<NextConfig['images']>['remotePatterns'] {
+  const patterns: NonNullable<NextConfig['images']>['remotePatterns'] = [
+    {
+      protocol: 'http',
+      hostname: 'localhost',
+      port: '3001',
+      pathname: '/api/**',
+    },
+    {
+      protocol: 'https',
+      hostname: 'lh3.googleusercontent.com',
+      pathname: '/**',
+    },
+  ];
+  try {
+    const parsed = new URL(apiUrl);
+    const protocol = parsed.protocol === 'https:' ? 'https' : 'http';
+    const isDefaultLocal =
+      protocol === 'http' && parsed.hostname === 'localhost' && parsed.port === '3001';
+    if (!isDefaultLocal) {
+      patterns.push({
+        protocol,
+        hostname: parsed.hostname,
+        ...(parsed.port ? { port: parsed.port } : {}),
+        pathname: '/api/**',
+      });
+    }
+  } catch {
+    // Ignore invalid build-time URL and keep default pattern.
+  }
+  return patterns;
+}
+
 const securityHeaders = [
   { key: 'X-DNS-Prefetch-Control', value: 'on' },
   { key: 'X-Frame-Options', value: 'DENY' },
@@ -13,15 +48,13 @@ const securityHeaders = [
     key: 'Content-Security-Policy',
     value: [
       "default-src 'self'",
-      // unsafe-eval + unsafe-inline needed for Next.js dev HMR; lock down in prod
       isDev
         ? "script-src 'self' 'unsafe-eval' 'unsafe-inline'"
         : "script-src 'self' 'unsafe-inline'",
-      "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-      "font-src 'self' https://fonts.gstatic.com",
-      "img-src 'self' data: blob:",
-      // Allow backend WS in dev; tighten NEXT_PUBLIC_WS_URL in production .env
-      `connect-src 'self' ${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001'} ws://localhost:3001 wss:`,
+      "style-src 'self' 'unsafe-inline'",
+      "font-src 'self' data:",
+      `img-src 'self' data: blob: https: ${apiUrl}`,
+      `connect-src 'self' ${apiUrl} ${wsConnectOrigin} wss: ws:`,
       "frame-ancestors 'none'",
       "object-src 'none'",
     ].join('; '),
@@ -29,33 +62,21 @@ const securityHeaders = [
 ];
 
 const nextConfig: NextConfig = {
-  // Running in standard server mode to support middleware-based auth redirects.
-  // (output: 'export' was removed — static export is incompatible with Next.js middleware)
   distDir: '.next',
 
-  // Allow Next.js Image component to load snapshots from the NestJS backend
   images: {
-    remotePatterns: [
-      {
-        protocol: 'http',
-        hostname: 'localhost',
-        port: '3001',
-        pathname: '/api/**',
-      },
-    ],
+    remotePatterns: buildRemotePatterns(),
   },
 
-  // Security headers on every page + API route (SEC-2)
   async headers() {
     return [{ source: '/(.*)', headers: securityHeaders }];
   },
 
-  // Rewrite /api/* to the backend in development — avoids browser CORS preflight
   async rewrites() {
     return [
       {
         source: '/api/:path*',
-        destination: `${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001'}/api/:path*`,
+        destination: `${apiUrl}/api/:path*`,
       },
     ];
   },

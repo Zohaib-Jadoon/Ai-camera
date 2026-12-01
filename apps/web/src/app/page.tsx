@@ -9,7 +9,7 @@ import AIVideoDemo from '@/components/AIVideoDemo';
 import SystemPipeline from '@/components/SystemPipeline';
 import BentoGrid from '@/components/BentoGrid';
 import {
-  ArrowRight, Shield, Cpu, Zap, Activity, Eye, Car,
+  ArrowRight, Shield, Cpu, Activity, Car,
   Siren, ShieldAlert, Sparkles, Fingerprint, Users, CheckCircle2, Layers
 } from 'lucide-react';
 

@@ -38,7 +38,7 @@ export default function AnalyticsPage() {
     },
   });
 
-  const byTypeData = summary?.byType?.map((t: any, i: number) => ({
+  const byTypeData: Array<{ name: string; value: number; color: string }> = summary?.byType?.map((t: { type: string; count: number }, i: number) => ({
     name: t.type,
     value: t.count,
     color: pieColors[i % pieColors.length],
@@ -122,7 +122,7 @@ export default function AnalyticsPage() {
             <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={1} initialDimension={{ width: 1, height: 1 }}>
               <PieChart>
                 <Pie data={byTypeData} cx="50%" cy="50%" innerRadius={50} outerRadius={80} paddingAngle={3} dataKey="value">
-                  {byTypeData.map((entry: any, index: number) => (
+                  {byTypeData.map((entry, index) => (
                     <Cell key={`cell-${index}`} fill={entry.color} />
                   ))}
                 </Pie>
@@ -130,7 +130,7 @@ export default function AnalyticsPage() {
             </ResponsiveContainer>
           </div>
           <div className="grid grid-cols-2 gap-2 mt-2">
-            {byTypeData.map((d: any) => (
+            {byTypeData.map((d) => (
               <div key={d.name} className="flex items-center justify-between text-xs">
                 <span className="flex items-center gap-2 text-slate-400">
                   <span className="w-2 h-2 rounded-full" style={{ backgroundColor: d.color }} />

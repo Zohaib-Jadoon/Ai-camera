@@ -1,22 +1,18 @@
 'use client';
 
-import { useEffect, useState, useRef } from 'react';
-import { io, Socket } from 'socket.io-client';
+import { useEffect, useState, useRef, useCallback } from 'react';
+import type { Socket } from 'socket.io-client';
 import {
-  TrendingUp, TrendingDown, Minus, BarChart3,
-  AlertTriangle, Clock, Cpu, Activity,
+  TrendingUp,
+  TrendingDown,
+  Minus,
+  BarChart3,
+  AlertTriangle,
+  Clock,
+  Cpu,
+  Activity,
 } from 'lucide-react';
-
-const WS_URL = process.env.NEXT_PUBLIC_WS_URL || 'http://localhost:3001';
-
-function getToken(): string | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const raw = localStorage.getItem('auth-storage');
-    if (!raw) return null;
-    return JSON.parse(raw)?.state?.token ?? null;
-  } catch { return null; }
-}
+import { getSocket } from '@/lib/socket';
 
 interface ForecastPoint {
   hour: number;
@@ -42,6 +38,13 @@ interface ForecastStats {
   pattern_hours: number;
 }
 
+interface ForecastResultPayload {
+  error?: string;
+  forecast?: ForecastPoint[];
+  anomalies?: AnomalyPoint[];
+  stats?: ForecastStats | null;
+}
+
 export default function ForecastPage() {
   const [forecast, setForecast] = useState<ForecastPoint[]>([]);
   const [anomalies, setAnomalies] = useState<AnomalyPoint[]>([]);
@@ -51,15 +54,19 @@ export default function ForecastPage() {
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
   const socketRef = useRef<Socket | null>(null);
 
+  const emitForecastRequest = useCallback(() => {
+    const socket = socketRef.current;
+    if (!socket) return;
+    setLoading(true);
+    setError('');
+    socket.emit('request_forecast', {});
+  }, []);
+
   useEffect(() => {
-    const token = getToken();
-    const socket = io(WS_URL, {
-      transports: ['websocket', 'polling'],
-      auth: token ? { token } : undefined,
-    });
+    const socket = getSocket();
     socketRef.current = socket;
 
-    socket.on('forecast_result', (payload: any) => {
+    const onForecastResult = (payload: ForecastResultPayload) => {
       setLoading(false);
       if (payload.error) {
         setError(payload.error);
@@ -70,23 +77,24 @@ export default function ForecastPage() {
         setLastUpdated(new Date());
         setError('');
       }
-    });
+    };
 
-    // Auto-request forecast on mount
-    socket.on('connect', () => {
-      setLoading(true);
-      socket.emit('request_forecast', {});
-    });
+    const onConnect = () => {
+      emitForecastRequest();
+    };
 
-    return () => { socket.disconnect(); socketRef.current = null; };
-  }, []);
+    socket.on('forecast_result', onForecastResult);
+    socket.on('connect', onConnect);
+    if (socket.connected) {
+      queueMicrotask(onConnect);
+    }
 
-  const requestForecast = () => {
-    if (!socketRef.current) return;
-    setLoading(true);
-    setError('');
-    socketRef.current.emit('request_forecast', {});
-  };
+    return () => {
+      socket.off('forecast_result', onForecastResult);
+      socket.off('connect', onConnect);
+      socketRef.current = null;
+    };
+  }, [emitForecastRequest]);
 
   const trendIcon = (trend: string) => {
     if (trend === 'increasing') return <TrendingUp className="w-4 h-4 text-red-400" />;
@@ -100,8 +108,7 @@ export default function ForecastPage() {
     return 'text-slate-400';
   };
 
-  // Find max predicted count for the bar chart
-  const maxPredicted = Math.max(...forecast.map(f => f.predicted_count), 1);
+  const maxPredicted = Math.max(...forecast.map((f) => f.predicted_count), 1);
 
   return (
     <div className="space-y-6">
@@ -113,7 +120,7 @@ export default function ForecastPage() {
           </p>
         </div>
         <button
-          onClick={requestForecast}
+          onClick={emitForecastRequest}
           disabled={loading}
           className="px-4 py-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-sm font-medium rounded-lg transition-colors flex items-center gap-2"
         >
@@ -125,7 +132,6 @@ export default function ForecastPage() {
         </button>
       </div>
 
-      {/* Data Stats */}
       {stats && (
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
           {[
@@ -133,7 +139,7 @@ export default function ForecastPage() {
             { label: 'Hours of Data', value: `${stats.hours_of_data}h`, icon: <Clock className="w-4 h-4 text-purple-400" /> },
             { label: 'Cameras Tracked', value: stats.cameras_tracked, icon: <BarChart3 className="w-4 h-4 text-emerald-400" /> },
             { label: 'Pattern Hours', value: stats.pattern_hours, icon: <Activity className="w-4 h-4 text-orange-400" /> },
-          ].map(s => (
+          ].map((s) => (
             <div key={s.label} className="bg-slate-900/50 border border-slate-800/60 rounded-xl p-4">
               <div className="flex items-center gap-2 mb-1">
                 {s.icon}
@@ -149,7 +155,6 @@ export default function ForecastPage() {
         <div className="bg-red-500/10 border border-red-500/30 rounded-xl p-4 text-red-300 text-sm">{error}</div>
       )}
 
-      {/* Forecast Chart (simple bar visualization) */}
       {forecast.length > 0 && (
         <div className="bg-slate-900/50 border border-slate-800/60 rounded-xl overflow-hidden">
           <div className="px-5 py-4 border-b border-slate-800/60 flex items-center justify-between">
@@ -190,7 +195,6 @@ export default function ForecastPage() {
         </div>
       )}
 
-      {/* Anomaly Detection */}
       <div className="bg-slate-900/50 border border-slate-800/60 rounded-xl overflow-hidden">
         <div className="px-5 py-4 border-b border-slate-800/60">
           <h2 className="text-base font-semibold text-white flex items-center gap-2">
@@ -244,7 +248,6 @@ export default function ForecastPage() {
         )}
       </div>
 
-      {/* Empty state when no data */}
       {!loading && forecast.length === 0 && !error && (
         <div className="bg-slate-900/50 border border-slate-800/60 rounded-xl p-12 flex flex-col items-center text-center">
           <BarChart3 className="w-16 h-16 text-slate-700 mb-4" />
@@ -254,7 +257,7 @@ export default function ForecastPage() {
             As the AI engine processes camera feeds, predictions will become available.
           </p>
           <button
-            onClick={requestForecast}
+            onClick={emitForecastRequest}
             className="mt-4 px-4 py-2 bg-blue-600/20 border border-blue-500/30 text-blue-400 rounded-lg text-sm hover:bg-blue-600/30 transition-colors"
           >
             Check Again

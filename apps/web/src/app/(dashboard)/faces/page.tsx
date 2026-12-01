@@ -1,9 +1,9 @@
 'use client';
-import { runUiAction } from '@/lib/ui-action';
+import { runUiAction, getApiErrorMessage } from '@/lib/ui-action';
 
 import { useState, useRef } from 'react';
 import { prepareFaceImage } from '@/lib/face-image';
-import { Users, Search, UserPlus, Tag, Loader2, X, UploadCloud, Image as ImageIcon, Bell, BellOff, Edit2, Check } from 'lucide-react';
+import { Search, UserPlus, Tag, Loader2, X, UploadCloud, Bell, BellOff, Edit2, Check } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { usePersons, useCreatePerson, useUpdatePerson, useDeletePerson, useUploadImage, Person } from '@/hooks/use-api';
 
@@ -36,7 +36,6 @@ export default function FacesPage() {
     alert_message: '',
     alert_enabled: false,
   });
-  const [photoPreview, setPhotoPreview] = useState<string | null>(null);
   const [photoBusy, setPhotoBusy] = useState(false);
   const photoLock = useRef(false);
   const [createError, setCreateError] = useState('');
@@ -50,8 +49,8 @@ export default function FacesPage() {
         const compressed = await prepareFaceImage(file);
         const result = await uploadImage.mutateAsync({ personId, imageB64: compressed });
         setUploadStatus({ id: personId, ok: true, msg: result.engine_sync_pending ? 'Face saved. Engine sync pending; reconnect the AI engine.' : result.duplicate ? 'This face photo is already enrolled ✓' : 'Face enrolled ✓' });
-      } catch (err: any) {
-        setUploadStatus({ id: personId, ok: false, msg: err.response?.data?.message || err.message || 'Upload failed' });
+      } catch (err: unknown) {
+        setUploadStatus({ id: personId, ok: false, msg: getApiErrorMessage(err, 'Upload failed') });
       } finally { photoLock.current = false; setPhotoBusy(false); }
   };
 
@@ -106,8 +105,8 @@ export default function FacesPage() {
     setForm({ name: '', tag: '', alert_message: '', alert_enabled: false });
     setPendingPhoto(null);
     setShowAdd(false);
-    } catch (error: any) {
-      setCreateError(error.response?.data?.message?.toString() || error.message || 'Person could not be saved');
+    } catch (error: unknown) {
+      setCreateError(getApiErrorMessage(error, 'Person could not be saved'));
     }
   };
 
@@ -175,6 +174,7 @@ export default function FacesPage() {
               <label className="flex items-center gap-3 cursor-pointer group">
                 <div className="relative w-20 h-20 rounded-xl border-2 border-dashed border-slate-700 group-hover:border-blue-500/60 overflow-hidden flex items-center justify-center bg-slate-900/60 transition-colors shrink-0">
                   {pendingPhoto ? (
+                    // eslint-disable-next-line @next/next/no-img-element
                     <img src={pendingPhoto} alt="preview" className="w-full h-full object-cover" />
                   ) : (
                     <UploadCloud className="w-6 h-6 text-slate-600 group-hover:text-blue-400 transition-colors" />
@@ -386,6 +386,7 @@ function PersonCard({
       <div className="flex items-start justify-between">
         <div className="flex items-center gap-3">
           {person.photo_url ? (
+            // eslint-disable-next-line @next/next/no-img-element
             <img
               src={person.photo_url}
               alt={person.name}
@@ -431,7 +432,7 @@ function PersonCard({
       <div className="mt-4 flex flex-col gap-2">
         <label className={cn(
           'py-2 text-xs font-medium rounded-lg transition-colors text-center cursor-pointer flex items-center justify-center gap-2',
-          (person as any).faceEmbeddings?.length > 0
+          ((person._count?.faceEmbeddings ?? person.faceEmbeddings?.length ?? 0) > 0)
             ? 'text-emerald-400 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/20'
             : 'text-slate-400 bg-slate-800/40 hover:bg-slate-800'
         )}>
@@ -442,8 +443,8 @@ function PersonCard({
           )}
           {isUploading
             ? 'Enrolling…'
-            : (person as any).faceEmbeddings?.length > 0
-              ? `${(person as any).faceEmbeddings.length} face(s) enrolled — add more`
+            : ((person._count?.faceEmbeddings ?? person.faceEmbeddings?.length ?? 0) > 0)
+              ? `${person._count?.faceEmbeddings ?? person.faceEmbeddings?.length ?? 0} face(s) enrolled — add more`
               : 'Upload Face Photo'}
           <input aria-label={`Face photo for ${person.name}`} type="file" accept="image/jpeg,image/png,image/webp" disabled={isUploading} className="hidden" onChange={onUpload} />
         </label>
@@ -452,7 +453,7 @@ function PersonCard({
             {uploadStatus.msg}
           </p>
         )}
-        {!(person as any).faceEmbeddings?.length && !uploadStatus && (
+        {(person._count?.faceEmbeddings ?? person.faceEmbeddings?.length ?? 0) === 0 && !uploadStatus && (
           <p className="text-[10px] text-amber-500/70 text-center">⚠ No face enrolled — AI cannot recognise this person</p>
         )}
         <div className="flex items-center gap-2">

@@ -1,21 +1,17 @@
 'use client';
 
-import { useEffect, useState, useRef, useCallback } from 'react';
-import { io, Socket } from 'socket.io-client';
-import {
-  PersonStanding, Swords, HardHat, ShieldAlert, AlertTriangle,
-  Activity, HeartPulse, Eye,
-} from 'lucide-react';
+import { useEffect, useState, useCallback } from 'react';
+import { PersonStanding, Swords, HardHat, ShieldAlert, HeartPulse } from 'lucide-react';
+import { getSocket } from '@/lib/socket';
 
-const WS_URL = process.env.NEXT_PUBLIC_WS_URL || 'http://localhost:3001';
-
-function getToken(): string | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const raw = localStorage.getItem('auth-storage');
-    if (!raw) return null;
-    return JSON.parse(raw)?.state?.token ?? null;
-  } catch { return null; }
+interface SafetyEventData {
+  camera_id?: string;
+  event_type?: string;
+  alertType?: string;
+  object_type?: string;
+  timestamp?: string;
+  violations?: string[];
+  confidence?: number;
 }
 
 interface SafetyEvent {
@@ -23,15 +19,14 @@ interface SafetyEvent {
   type: 'fall' | 'fight' | 'ppe';
   camera_id: string;
   timestamp: string;
-  data: Record<string, any>;
+  data: SafetyEventData;
 }
 
 export default function SafetyPage() {
   const [events, setEvents] = useState<SafetyEvent[]>([]);
   const [stats, setStats] = useState({ falls: 0, fights: 0, ppe: 0 });
-  const socketRef = useRef<Socket | null>(null);
 
-  const addEvent = useCallback((type: SafetyEvent['type'], payload: any) => {
+  const addEvent = useCallback((type: SafetyEvent['type'], payload: SafetyEventData) => {
     const evt: SafetyEvent = {
       id: `${type}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       type,
@@ -39,8 +34,8 @@ export default function SafetyPage() {
       timestamp: payload.timestamp || new Date().toISOString(),
       data: payload,
     };
-    setEvents(prev => [evt, ...prev].slice(0, 100));
-    setStats(prev => ({
+    setEvents((prev) => [evt, ...prev].slice(0, 100));
+    setStats((prev) => ({
       ...prev,
       falls: prev.falls + (type === 'fall' ? 1 : 0),
       fights: prev.fights + (type === 'fight' ? 1 : 0),
@@ -49,26 +44,28 @@ export default function SafetyPage() {
   }, []);
 
   useEffect(() => {
-    const token = getToken();
-    const socket = io(WS_URL, {
-      transports: ['websocket', 'polling'],
-      auth: token ? { token } : undefined,
-    });
-    socketRef.current = socket;
+    const socket = getSocket();
 
-    socket.on('alert', (p: any) => {
+    const onAlert = (p: SafetyEventData) => {
       const t = (p.event_type || p.alertType || p.object_type || '').toUpperCase();
       if (t.includes('FALL')) addEvent('fall', p);
       else if (t.includes('FIGHT')) addEvent('fight', p);
       else if (t.includes('PPE')) addEvent('ppe', p);
-    });
+    };
 
-    return () => { socket.disconnect(); socketRef.current = null; };
+    socket.on('alert', onAlert);
+    socket.on('safety_event', onAlert);
+
+    return () => {
+      socket.off('alert', onAlert);
+      socket.off('safety_event', onAlert);
+    };
   }, [addEvent]);
 
   const severityBadge = (type: string) => {
-    if (type === 'fall') return <span className="px-2 py-0.5 bg-red-500/20 text-red-300 rounded text-[10px] font-bold uppercase tracking-wider">Critical</span>;
-    if (type === 'fight') return <span className="px-2 py-0.5 bg-red-500/20 text-red-300 rounded text-[10px] font-bold uppercase tracking-wider">Critical</span>;
+    if (type === 'fall' || type === 'fight') {
+      return <span className="px-2 py-0.5 bg-red-500/20 text-red-300 rounded text-[10px] font-bold uppercase tracking-wider">Critical</span>;
+    }
     return <span className="px-2 py-0.5 bg-amber-500/20 text-amber-300 rounded text-[10px] font-bold uppercase tracking-wider">High</span>;
   };
 
@@ -85,7 +82,6 @@ export default function SafetyPage() {
         <p className="text-sm text-slate-400 mt-1">Fall detection, fight/aggression monitoring, and PPE compliance tracking</p>
       </div>
 
-      {/* Stats */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         {[
           { label: 'Fall Alerts', value: stats.falls, icon: <PersonStanding className="w-5 h-5 text-red-400" />, color: 'from-red-500/20 to-red-500/5 border-red-500/20', note: 'Uses YOLOv8-Pose keypoints' },
@@ -105,7 +101,6 @@ export default function SafetyPage() {
         ))}
       </div>
 
-      {/* Live Events */}
       <div className="bg-slate-900/50 border border-slate-800/60 rounded-xl overflow-hidden">
         <div className="px-5 py-4 border-b border-slate-800/60 flex items-center justify-between">
           <h2 className="text-base font-semibold text-white flex items-center gap-2">
@@ -145,7 +140,7 @@ export default function SafetyPage() {
                         {evt.data.violations && (
                           <span className="text-amber-400">Missing: {evt.data.violations.join(', ')}</span>
                         )}
-                        {evt.data.confidence && (
+                        {evt.data.confidence != null && (
                           <span>Confidence: {(evt.data.confidence * 100).toFixed(0)}%</span>
                         )}
                       </div>

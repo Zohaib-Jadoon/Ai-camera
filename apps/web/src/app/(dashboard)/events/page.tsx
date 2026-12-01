@@ -1,7 +1,7 @@
 'use client';
 
 import { useState } from 'react';
-import { Filter, Search, Eye, Camera, Clock, Loader2 } from 'lucide-react';
+import { Search, Eye, Camera, Clock, Loader2 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useDetections, Detection } from '@/hooks/use-api';
 import DetectionDetailModal from '@/components/DetectionDetailModal';

@@ -1,9 +1,9 @@
 'use client';
 
-import { useState, useEffect } from 'react';
-import { Settings, Bell, Shield, Cpu, Users, Sliders, Save, Loader2, CheckCircle } from 'lucide-react';
+import { useState } from 'react';
+import { Bell, Shield, Cpu, Users, Sliders, Save, Loader2, CheckCircle } from 'lucide-react';
 import { cn } from '@/lib/utils';
-import { useUsers, User, useSettings, useUpdateSettings } from '@/hooks/use-api';
+import { useUsers, User, useSettings, useUpdateSettings, type AppSettings } from '@/hooks/use-api';
 import { useAuthStore } from '@/store/auth-store';
 
 const tabs = [
@@ -44,27 +44,24 @@ export default function SettingsPage() {
   const { data: savedSettings, isLoading: settingsLoading } = useSettings();
   const updateSettings = useUpdateSettings();
 
-  const [settings, setSettings] = useState<Record<string, any>>(defaultSettings);
+  const [draft, setDraft] = useState<AppSettings>({});
   const [saved, setSaved] = useState(false);
   const [saveError, setSaveError] = useState('');
 
-  useEffect(() => {
-    if (savedSettings) {
-      setSettings((prev: Record<string, any>) => ({ ...prev, ...savedSettings }));
-    }
-  }, [savedSettings]);
+  const settings: AppSettings = { ...defaultSettings, ...savedSettings, ...draft };
 
   const toggle = (key: string) =>
-    setSettings((prev: Record<string, any>) => ({ ...prev, [key]: !prev[key] }));
+    setDraft((prev) => ({ ...prev, [key]: !settings[key] }));
 
-  const setValue = (key: string, value: any) =>
-    setSettings((prev: Record<string, any>) => ({ ...prev, [key]: value }));
+  const setValue = (key: string, value: string | number | boolean) =>
+    setDraft((prev) => ({ ...prev, [key]: value }));
 
   const handleSave = async () => {
     setSaved(false);
     setSaveError('');
     try {
       await updateSettings.mutateAsync(settings);
+      setDraft({});
       setSaved(true);
     } catch {
       setSaveError('Settings could not be saved. Please check your connection and try again.');
@@ -199,7 +196,7 @@ export default function SettingsPage() {
                     <div key={a.key} className="flex items-center justify-between py-3 border-b border-slate-800/40">
                       <span className="text-xs text-slate-300">{a.label}</span>
                       <input
-                        value={settings[a.key] || ''}
+                        value={String(settings[a.key] ?? '')}
                         disabled
                         onChange={(e) => setValue(a.key, e.target.value)}
                         className="w-20 bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-white text-right focus:outline-none focus:border-blue-500/50"
@@ -223,7 +220,7 @@ export default function SettingsPage() {
                       <div key={s.key}>
                         <label className="block text-[10px] text-slate-500 mb-1">{s.label}</label>
                         <input
-                          value={settings[s.key] || ''}
+                          value={String(settings[s.key] ?? '')}
                           disabled
                           onChange={(e) => setValue(s.key, e.target.value)}
                           className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-blue-500/50"

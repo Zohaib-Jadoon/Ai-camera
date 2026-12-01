@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { Play, Pause, ShieldAlert, Cpu, Activity, Video, Eye, Filter, Zap, Target } from 'lucide-react';
+import { Play, Pause, ShieldAlert, Cpu, Video, Filter } from 'lucide-react';
 
 interface BoundingBox {
   id: string;
