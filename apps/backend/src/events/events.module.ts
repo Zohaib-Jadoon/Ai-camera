@@ -10,6 +10,7 @@ import { CameraModule } from '../camera/camera.module';
 import { FacesModule } from '../faces/faces.module';
 import { RecordingModule } from '../recording/recording.module';
 import { PeopleOperationsModule } from '../people-operations/people-operations.module';
+import { WebhooksModule } from '../webhooks/webhooks.module';
 
 @Module({
   imports: [
@@ -21,6 +22,7 @@ import { PeopleOperationsModule } from '../people-operations/people-operations.m
     forwardRef(() => CameraModule),
     FacesModule,
     RecordingModule, // 🐦 Frigate: provides RecordingService for start_recording handler
+    WebhooksModule,
   ],
   providers: [EventsGateway, EngineHealthService],
   controllers: [EngineHealthController],

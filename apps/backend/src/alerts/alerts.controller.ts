@@ -9,27 +9,19 @@ import {
   UseGuards,
   HttpCode,
   HttpStatus,
-  ParseIntPipe,
-  DefaultValuePipe,
   Req,
 } from '@nestjs/common';
+import { Request } from 'express';
 import { AlertsService } from './alerts.service';
 import { ReviewAlertDto } from './dto/review-alert.dto';
-import {
-  CreateAlertDto,
-  UpdateAlertStatusDto,
-} from './dto/create-alert.dto';
+import { CreateAlertDto, UpdateAlertStatusDto } from './dto/create-alert.dto';
 import { AssignAlertDto } from './dto/assign-alert.dto';
+import { FindAlertsQueryDto } from './dto/find-alerts-query.dto';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { RolesGuard } from '../auth/roles.guard';
 import { Roles } from '../auth/roles.decorator';
 import { Role } from '@prisma/client';
-import {
-  ApiTags,
-  ApiBearerAuth,
-  ApiOperation,
-  ApiQuery,
-} from '@nestjs/swagger';
+import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 
 @ApiTags('alerts')
 @ApiBearerAuth()
@@ -40,19 +32,12 @@ export class AlertsController {
 
   @Get()
   @ApiOperation({ summary: 'List alerts with optional filters' })
-  @ApiQuery({
-    name: 'status',
-    required: false,
-    enum: ['PENDING', 'ACKNOWLEDGED', 'RESOLVED'],
-  })
-  @ApiQuery({ name: 'assignee', required: false, type: String })
-  @ApiQuery({ name: 'limit', required: false, type: Number })
-  findAll(
-    @Query('status') status?: string,
-    @Query('assignee') assignee?: string,
-    @Query('limit', new DefaultValuePipe(100), ParseIntPipe) limit?: number,
-  ) {
-    return this.alertsService.findAll(status, assignee, limit);
+  findAll(@Query() query: FindAlertsQueryDto) {
+    return this.alertsService.findAll(
+      query.status,
+      query.assignee,
+      query.limit ?? 100,
+    );
   }
 
   @Get('active-count')
@@ -65,17 +50,14 @@ export class AlertsController {
   @Roles(Role.ADMIN, Role.SECURITY_OPERATOR)
   @ApiOperation({ summary: 'Manually create an alert' })
   create(@Body() body: CreateAlertDto) {
-    return this.alertsService.create(body);
+    return this.alertsService.create({ ...body, manual: true });
   }
 
   @Patch(':id/assign')
   @Roles(Role.ADMIN, Role.SECURITY_OPERATOR)
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Assign an alert to a user' })
-  assign(
-    @Param('id') id: string,
-    @Body() dto: AssignAlertDto,
-  ) {
+  assign(@Param('id') id: string, @Body() dto: AssignAlertDto) {
     return this.alertsService.assign(id, dto.assigneeId);
   }
 
@@ -85,16 +67,25 @@ export class AlertsController {
   @ApiOperation({
     summary: 'Update alert status (PENDING → ACKNOWLEDGED → RESOLVED)',
   })
-  updateStatus(
-    @Param('id') id: string,
-    @Body() dto: UpdateAlertStatusDto,
-  ) {
+  updateStatus(@Param('id') id: string, @Body() dto: UpdateAlertStatusDto) {
     return this.alertsService.updateStatus(id, dto.status);
   }
 
   @Post(':id/review')
   @Roles(Role.ADMIN, Role.SECURITY_OPERATOR)
-  review(@Param('id') id: string, @Body() dto: ReviewAlertDto, @Req() req: any) {
-    return this.alertsService.review(id, dto.verdict, dto.note, req.user.sub);
+  review(
+    @Param('id') id: string,
+    @Body() dto: ReviewAlertDto,
+    @Req() req: Request,
+  ) {
+    const rawUser: unknown = req.user;
+    const reviewer =
+      rawUser &&
+      typeof rawUser === 'object' &&
+      'sub' in rawUser &&
+      typeof rawUser.sub === 'string'
+        ? rawUser.sub
+        : '';
+    return this.alertsService.review(id, dto.verdict, dto.note, reviewer);
   }
 }

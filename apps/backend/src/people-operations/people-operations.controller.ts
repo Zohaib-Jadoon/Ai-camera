@@ -8,6 +8,7 @@ import {
   Query,
   Req,
 } from '@nestjs/common';
+import { Request } from 'express';
 import {
   IsDateString,
   IsIn,
@@ -46,14 +47,22 @@ export class PeopleOperationsController {
   @Patch('attendance/:id/review') review(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() body: ReviewDto,
-    @Req() req: any,
+    @Req() req: Request,
   ) {
+    const rawUser: unknown = req.user;
+    const reviewerId =
+      rawUser &&
+      typeof rawUser === 'object' &&
+      'sub' in rawUser &&
+      typeof rawUser.sub === 'string'
+        ? rawUser.sub
+        : '';
     return this.service.review(
       id,
       body.revision,
       body.status,
       body.note,
-      req.user.sub,
+      reviewerId,
     );
   }
   @Get('counts') counts() {

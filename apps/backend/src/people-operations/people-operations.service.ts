@@ -10,11 +10,66 @@ import { createHash } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { attendanceDays } from './attendance-time';
 
+interface FaceObservationPayload {
+  timestamp?: unknown;
+  person_id?: unknown;
+  person_name?: unknown;
+  camera_id?: unknown;
+  is_known?: unknown;
+  confirmed?: unknown;
+  quality_ok?: unknown;
+  confidence?: unknown;
+}
+
+interface CountObservationPayload {
+  timestamp?: unknown;
+  count?: unknown;
+  camera_id?: unknown;
+}
+
+interface JourneyObservationPayload {
+  timestamp?: unknown;
+  camera_id?: unknown;
+  matched_camera?: unknown;
+  track_id?: unknown;
+  global_id?: unknown;
+  model?: unknown;
+  similarity?: unknown;
+}
+
 @Injectable()
 export class PeopleOperationsService implements OnModuleInit, OnModuleDestroy {
   private timer?: ReturnType<typeof setInterval>;
   private readonly logger = new Logger(PeopleOperationsService.name);
+  private readonly personQueues = new Map<string, Promise<void>>();
+
   constructor(private readonly prisma: PrismaService) {}
+
+  /** Per-person async mutex preventing concurrent observations from racing out of order. */
+  private async enqueuePersonTask<T>(
+    queueKey: string,
+    task: () => Promise<T>,
+  ): Promise<T> {
+    const prev = this.personQueues.get(queueKey) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(
+      () => current,
+      () => current,
+    );
+    this.personQueues.set(queueKey, tail);
+    await prev.catch(() => {});
+    try {
+      return await task();
+    } finally {
+      release();
+      if (this.personQueues.get(queueKey) === tail) {
+        this.personQueues.delete(queueKey);
+      }
+    }
+  }
 
   onModuleInit() {
     this.timer = setInterval(
@@ -59,7 +114,7 @@ export class PeopleOperationsService implements OnModuleInit, OnModuleDestroy {
   }
 
   /** Named room observations only; camera silence and appearance ReID never imply a departure. */
-  async observeRoomFace(payload: any) {
+  async observeRoomFace(payload: FaceObservationPayload) {
     const timestamp = this.sourceTime(payload?.timestamp);
     if (
       !timestamp ||
@@ -69,176 +124,184 @@ export class PeopleOperationsService implements OnModuleInit, OnModuleDestroy {
       payload.is_known !== true ||
       payload.confirmed !== true ||
       payload.quality_ok !== true ||
+      typeof payload.confidence !== 'number' ||
       !Number.isFinite(payload.confidence) ||
       payload.confidence > 1
     )
       return [];
-    return this.prisma.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`room:${payload.person_id}`}))`;
-      // Read opt-in after acquiring the same lock used when preferences are changed.
-      const person = await tx.person.findUnique({
-        where: { id: payload.person_id },
-      });
-      if (
-        !person ||
-        (!person.room_entry_alerts && !person.room_exit_alerts) ||
-        !person.room_camera_ids.includes(payload.camera_id)
-      )
-        return [];
-      const camera = await tx.camera.findUnique({
-        where: { id: payload.camera_id },
-        include: { group: true },
-      });
-      if (
-        !camera?.face_enabled ||
-        !camera.group ||
-        !['INSIDE', 'ENTRY', 'EXIT'].includes(camera.movement_role) ||
-        payload.confidence < camera.face_match_threshold
-      )
-        return [];
-      let previous = await tx.personRoomState.findUnique({
-        where: { person_id: person.id },
-      });
-      if (previous && timestamp <= previous.last_seen) return [];
-      if (previous) {
-        const source = await tx.camera.findUnique({
-          where: { id: previous.camera_id },
+
+    const personId = payload.person_id;
+    const cameraId = payload.camera_id;
+    const confidence = payload.confidence;
+
+    return this.enqueuePersonTask(`room:${personId}`, () =>
+      this.prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`room:${personId}`}))`;
+        // Read opt-in after acquiring the same lock used when preferences are changed.
+        const person = await tx.person.findUnique({
+          where: { id: personId },
         });
         if (
-          !source?.face_enabled ||
-          source.movement_role === 'OFF' ||
-          source.group_id !== previous.room_id ||
-          !person.room_camera_ids.includes(previous.camera_id)
+          !person ||
+          (!person.room_entry_alerts && !person.room_exit_alerts) ||
+          !person.room_camera_ids.includes(cameraId)
         )
-          previous = null;
-      }
-      const inside = camera.movement_role !== 'EXIT';
-      const sameRoom = previous?.room_id === camera.group.id;
-      if (previous && sameRoom && previous.inside === inside) {
-        await tx.personRoomState.update({
-          where: { person_id: person.id },
-          data: {
-            last_seen: timestamp,
-            camera_id: camera.id,
-            room_name: camera.group.name,
-          },
-        });
-        return [];
-      }
-      // Ignore conflicting overlapping views and debounce repeated room changes.
-      if (
-        previous &&
-        (timestamp.getTime() - previous.last_seen.getTime() < 2000 ||
-          timestamp.getTime() - previous.changed_at.getTime() <
-            person.room_cooldown_sec * 1000)
-      )
-        return [];
-      if (
-        !inside &&
-        previous &&
-        !sameRoom &&
-        timestamp.getTime() - previous.last_seen.getTime() < 600000
-      )
-        return [];
-      const transitions: {
-        room_id: string;
-        room_name: string;
-        action: string;
-        evidence: string;
-        message: string;
-      }[] = [];
-      if (
-        inside &&
-        previous?.inside &&
-        !sameRoom &&
-        timestamp.getTime() - previous.last_seen.getTime() <= 600000
-      ) {
-        transitions.push({
-          room_id: previous.room_id,
-          room_name: previous.room_name,
-          action: 'LEFT',
-          evidence: 'ROOM_HANDOFF_INFERRED',
-          message: `${person.name} left ${previous.room_name} (inferred: now seen in ${camera.group.name}; review required)`,
-        });
-      }
-      transitions.push({
-        room_id: camera.group.id,
-        room_name: camera.group.name,
-        action: inside ? 'ENTERED' : 'LEFT',
-        evidence:
-          camera.movement_role === 'INSIDE'
-            ? 'ROOM_SIGHTING_INFERRED'
-            : 'CONFIGURED_BOUNDARY_CAMERA',
-        message: inside
-          ? `${person.name} entered ${camera.group.name} (inferred from a confirmed face sighting; review required)`
-          : `${person.name} left ${camera.group.name} (exit-camera observation, direction not verified; review required)`,
-      });
-      const notices: {
-        person_id: string;
-        person_name: string;
-        camera_id: string;
-        alert_id: string;
-        alert_type: string;
-        message: string;
-        confidence: number;
-        timestamp: string;
-      }[] = [];
-      for (const transition of transitions) {
-        const row = await tx.personRoomMovement.create({
-          data: {
-            ...transition,
-            person_id: person.id,
-            camera_id: camera.id,
-            camera_name: camera.name,
-            confidence: payload.confidence,
-            timestamp,
-          },
+          return [];
+        const camera = await tx.camera.findUnique({
+          where: { id: cameraId },
+          include: { group: true },
         });
         if (
-          transition.action === 'ENTERED'
-            ? person.room_entry_alerts
-            : person.room_exit_alerts
-        ) {
-          const alert = await tx.alert.create({
+          !camera?.face_enabled ||
+          !camera.group ||
+          !['INSIDE', 'ENTRY', 'EXIT'].includes(camera.movement_role) ||
+          confidence < camera.face_match_threshold
+        )
+          return [];
+        let previous = await tx.personRoomState.findUnique({
+          where: { person_id: person.id },
+        });
+        if (previous && timestamp <= previous.last_seen) return [];
+        if (previous) {
+          const source = await tx.camera.findUnique({
+            where: { id: previous.camera_id },
+          });
+          if (
+            !source?.face_enabled ||
+            source.movement_role === 'OFF' ||
+            source.group_id !== previous.room_id ||
+            !person.room_camera_ids.includes(previous.camera_id)
+          )
+            previous = null;
+        }
+        const inside = camera.movement_role !== 'EXIT';
+        const sameRoom = previous?.room_id === camera.group.id;
+        if (previous && sameRoom && previous.inside === inside) {
+          await tx.personRoomState.update({
+            where: { person_id: person.id },
             data: {
-              event_id: row.id,
-              alert_type: `ROOM_${transition.action}`,
-              message: transition.message,
+              last_seen: timestamp,
               camera_id: camera.id,
-              severity: 'LOW',
+              room_name: camera.group.name,
             },
           });
-          await tx.personRoomMovement.update({
-            where: { id: row.id },
-            data: { alert_id: alert.id },
-          });
-          notices.push({
-            person_id: person.id,
-            person_name: person.name,
-            camera_id: camera.id,
-            alert_id: alert.id,
-            alert_type: alert.alert_type,
-            message: transition.message,
-            confidence: payload.confidence,
-            timestamp: timestamp.toISOString(),
+          return [];
+        }
+        // Ignore conflicting overlapping views and debounce repeated room changes.
+        if (
+          previous &&
+          (timestamp.getTime() - previous.last_seen.getTime() < 2000 ||
+            timestamp.getTime() - previous.changed_at.getTime() <
+              person.room_cooldown_sec * 1000)
+        )
+          return [];
+        if (
+          !inside &&
+          previous &&
+          !sameRoom &&
+          timestamp.getTime() - previous.last_seen.getTime() < 600000
+        )
+          return [];
+        const transitions: {
+          room_id: string;
+          room_name: string;
+          action: string;
+          evidence: string;
+          message: string;
+        }[] = [];
+        if (
+          inside &&
+          previous?.inside &&
+          !sameRoom &&
+          timestamp.getTime() - previous.last_seen.getTime() <= 600000
+        ) {
+          transitions.push({
+            room_id: previous.room_id,
+            room_name: previous.room_name,
+            action: 'LEFT',
+            evidence: 'ROOM_HANDOFF_INFERRED',
+            message: `${person.name} left ${previous.room_name} (inferred: now seen in ${camera.group.name}; review required)`,
           });
         }
-      }
-      const state = {
-        room_id: camera.group.id,
-        room_name: camera.group.name,
-        camera_id: camera.id,
-        inside,
-        last_seen: timestamp,
-        changed_at: timestamp,
-      };
-      await tx.personRoomState.upsert({
-        where: { person_id: person.id },
-        create: { person_id: person.id, ...state },
-        update: state,
-      });
-      return notices;
-    });
+        transitions.push({
+          room_id: camera.group.id,
+          room_name: camera.group.name,
+          action: inside ? 'ENTERED' : 'LEFT',
+          evidence:
+            camera.movement_role === 'INSIDE'
+              ? 'ROOM_SIGHTING_INFERRED'
+              : 'CONFIGURED_BOUNDARY_CAMERA',
+          message: inside
+            ? `${person.name} entered ${camera.group.name} (inferred from a confirmed face sighting; review required)`
+            : `${person.name} left ${camera.group.name} (exit-camera observation, direction not verified; review required)`,
+        });
+        const notices: {
+          person_id: string;
+          person_name: string;
+          camera_id: string;
+          alert_id: string;
+          alert_type: string;
+          message: string;
+          confidence: number;
+          timestamp: string;
+        }[] = [];
+        for (const transition of transitions) {
+          const row = await tx.personRoomMovement.create({
+            data: {
+              ...transition,
+              person_id: person.id,
+              camera_id: camera.id,
+              camera_name: camera.name,
+              confidence,
+              timestamp,
+            },
+          });
+          if (
+            transition.action === 'ENTERED'
+              ? person.room_entry_alerts
+              : person.room_exit_alerts
+          ) {
+            const alert = await tx.alert.create({
+              data: {
+                event_id: row.id,
+                alert_type: `ROOM_${transition.action}`,
+                message: transition.message,
+                camera_id: camera.id,
+                severity: 'LOW',
+              },
+            });
+            await tx.personRoomMovement.update({
+              where: { id: row.id },
+              data: { alert_id: alert.id },
+            });
+            notices.push({
+              person_id: person.id,
+              person_name: person.name,
+              camera_id: camera.id,
+              alert_id: alert.id,
+              alert_type: alert.alert_type,
+              message: transition.message,
+              confidence,
+              timestamp: timestamp.toISOString(),
+            });
+          }
+        }
+        const state = {
+          room_id: camera.group.id,
+          room_name: camera.group.name,
+          camera_id: camera.id,
+          inside,
+          last_seen: timestamp,
+          changed_at: timestamp,
+        };
+        await tx.personRoomState.upsert({
+          where: { person_id: person.id },
+          create: { person_id: person.id, ...state },
+          update: state,
+        });
+        return notices;
+      }),
+    );
   }
 
   roomMovements(personId?: string) {
@@ -250,92 +313,105 @@ export class PeopleOperationsService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  async observeFace(payload: any) {
+  async observeFace(payload: FaceObservationPayload) {
     const timestamp = this.sourceTime(payload?.timestamp);
     if (
       !timestamp ||
-      !payload?.person_id ||
-      !payload?.is_known ||
-      payload?.confirmed !== true ||
-      payload?.quality_ok !== true
-    )
+      typeof payload?.person_id !== 'string' ||
+      !payload.person_id ||
+      typeof payload?.camera_id !== 'string' ||
+      !payload.camera_id ||
+      payload.is_known !== true ||
+      payload.confirmed !== true ||
+      payload.quality_ok !== true ||
+      typeof payload.confidence !== 'number' ||
+      !Number.isFinite(payload.confidence)
+    ) {
       return;
-    const [person, camera] = await Promise.all([
-      this.prisma.person.findUnique({ where: { id: payload.person_id } }),
-      this.prisma.camera.findUnique({ where: { id: payload.camera_id } }),
-    ]);
-    if (
-      !person?.attendance_enabled ||
-      !camera?.face_enabled ||
-      camera.attendance_role === 'OFF' ||
-      !Number.isFinite(payload.confidence) ||
-      payload.confidence < camera.face_match_threshold
-    )
-      return;
-    const days = attendanceDays(
-      timestamp,
-      person.attendance_timezone,
-      person.shift_start_minute,
-      person.shift_end_minute,
-    );
-    const receipt = createHash('sha256')
-      .update(`${person.id}/${camera.id}/${timestamp.toISOString()}`)
-      .digest('hex');
-    await this.prisma.$transaction(async (tx) => {
-      // Serializes observations from different cameras for the same participant.
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${person.id}))`;
-      const accepted = await tx.attendanceReceipt.createMany({
-        data: [{ id: receipt, timestamp }],
-        skipDuplicates: true,
-      });
-      if (!accepted.count) return;
-      for (const mode of ['DAILY', 'SHIFT'] as const) {
-        const day = mode === 'DAILY' ? days.daily : days.shift;
-        const where = {
-          person_id_day_mode: { person_id: person.id, day, mode },
-        };
-        const old = await tx.attendanceRecord.findUnique({ where });
-        const entry = camera.attendance_role === 'ENTRY' ? timestamp : null;
-        const exit = camera.attendance_role === 'EXIT' ? timestamp : null;
-        const earlier = (a: Date | null, b: Date | null) =>
-          !a ? b : !b ? a : a < b ? a : b;
-        const later = (a: Date | null, b: Date | null) =>
-          !a ? b : !b ? a : a > b ? a : b;
-        if (!old) {
-          await tx.attendanceRecord.create({
-            data: {
-              person_id: person.id,
-              day,
-              mode,
-              timezone: person.attendance_timezone,
-              shift_start_minute: person.shift_start_minute,
-              shift_end_minute: person.shift_end_minute,
-              first_seen: timestamp,
-              last_seen: timestamp,
-              entry_at: entry,
-              exit_at: exit,
-              camera_ids: [camera.id],
-            },
-          });
-        } else {
-          await tx.attendanceRecord.update({
-            where,
-            data: {
-              first_seen: earlier(old.first_seen, timestamp)!,
-              last_seen: later(old.last_seen, timestamp)!,
-              entry_at: earlier(old.entry_at, entry),
-              exit_at: later(old.exit_at, exit),
-              camera_ids: Array.from(new Set([...old.camera_ids, camera.id])),
-              observations: { increment: 1 },
-              review_status: 'PENDING',
-              reviewed_by: null,
-              reviewed_at: null,
-              review_note: null,
-              revision: { increment: 1 },
-            },
-          });
-        }
+    }
+
+    const personId = payload.person_id;
+    const cameraId = payload.camera_id;
+    const confidence = payload.confidence;
+
+    await this.enqueuePersonTask(`face:${personId}`, async () => {
+      const [person, camera] = await Promise.all([
+        this.prisma.person.findUnique({ where: { id: personId } }),
+        this.prisma.camera.findUnique({ where: { id: cameraId } }),
+      ]);
+      if (
+        !person?.attendance_enabled ||
+        !camera?.face_enabled ||
+        camera.attendance_role === 'OFF' ||
+        confidence < camera.face_match_threshold
+      ) {
+        return;
       }
+      const days = attendanceDays(
+        timestamp,
+        person.attendance_timezone,
+        person.shift_start_minute,
+        person.shift_end_minute,
+      );
+      const receipt = createHash('sha256')
+        .update(`${person.id}/${camera.id}/${timestamp.toISOString()}`)
+        .digest('hex');
+      await this.prisma.$transaction(async (tx) => {
+        // Serializes observations from different cameras for the same participant.
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${person.id}))`;
+        const accepted = await tx.attendanceReceipt.createMany({
+          data: [{ id: receipt, timestamp }],
+          skipDuplicates: true,
+        });
+        if (!accepted.count) return;
+        for (const mode of ['DAILY', 'SHIFT'] as const) {
+          const day = mode === 'DAILY' ? days.daily : days.shift;
+          const where = {
+            person_id_day_mode: { person_id: person.id, day, mode },
+          };
+          const old = await tx.attendanceRecord.findUnique({ where });
+          const entry = camera.attendance_role === 'ENTRY' ? timestamp : null;
+          const exit = camera.attendance_role === 'EXIT' ? timestamp : null;
+          const earlier = (a: Date | null, b: Date | null) =>
+            !a ? b : !b ? a : a < b ? a : b;
+          const later = (a: Date | null, b: Date | null) =>
+            !a ? b : !b ? a : a > b ? a : b;
+          if (!old) {
+            await tx.attendanceRecord.create({
+              data: {
+                person_id: person.id,
+                day,
+                mode,
+                timezone: person.attendance_timezone,
+                shift_start_minute: person.shift_start_minute,
+                shift_end_minute: person.shift_end_minute,
+                first_seen: timestamp,
+                last_seen: timestamp,
+                entry_at: entry,
+                exit_at: exit,
+                camera_ids: [camera.id],
+              },
+            });
+          } else {
+            await tx.attendanceRecord.update({
+              where,
+              data: {
+                first_seen: earlier(old.first_seen, timestamp)!,
+                last_seen: later(old.last_seen, timestamp)!,
+                entry_at: earlier(old.entry_at, entry),
+                exit_at: later(old.exit_at, exit),
+                camera_ids: Array.from(new Set([...old.camera_ids, camera.id])),
+                observations: { increment: 1 },
+                review_status: 'PENDING',
+                reviewed_by: null,
+                reviewed_at: null,
+                review_note: null,
+                revision: { increment: 1 },
+              },
+            });
+          }
+        }
+      });
     });
   }
 
@@ -374,11 +450,12 @@ export class PeopleOperationsService implements OnModuleInit, OnModuleDestroy {
     return { updated: true };
   }
 
-  async count(payload: any) {
+  async count(payload: CountObservationPayload) {
     const timestamp = this.sourceTime(payload?.timestamp);
     if (
       !timestamp ||
-      !Number.isInteger(payload?.count) ||
+      typeof payload?.count !== 'number' ||
+      !Number.isInteger(payload.count) ||
       payload.count < 0 ||
       payload.count > 100000 ||
       typeof payload.camera_id !== 'string'
@@ -416,13 +493,21 @@ export class PeopleOperationsService implements OnModuleInit, OnModuleDestroy {
     }));
   }
 
-  async journey(payload: any) {
+  async journey(payload: JourneyObservationPayload) {
     const timestamp = this.sourceTime(payload?.timestamp);
     if (
       !timestamp ||
-      !['camera_id', 'matched_camera', 'track_id', 'global_id', 'model'].every(
-        (key) => typeof payload[key] === 'string' && payload[key].length <= 200,
-      ) ||
+      typeof payload.camera_id !== 'string' ||
+      payload.camera_id.length > 200 ||
+      typeof payload.matched_camera !== 'string' ||
+      payload.matched_camera.length > 200 ||
+      typeof payload.track_id !== 'string' ||
+      payload.track_id.length > 200 ||
+      typeof payload.global_id !== 'string' ||
+      payload.global_id.length > 200 ||
+      typeof payload.model !== 'string' ||
+      payload.model.length > 200 ||
+      typeof payload.similarity !== 'number' ||
       !Number.isFinite(payload.similarity) ||
       payload.similarity < 0 ||
       payload.similarity > 1 ||

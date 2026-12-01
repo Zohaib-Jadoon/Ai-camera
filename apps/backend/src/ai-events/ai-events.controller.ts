@@ -1,7 +1,19 @@
-import { Controller, Get, Query, DefaultValuePipe, ParseIntPipe, UseGuards } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Query,
+  DefaultValuePipe,
+  ParseIntPipe,
+  UseGuards,
+} from '@nestjs/common';
 import { AiEventsService } from './ai-events.service';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
-import { ApiTags, ApiBearerAuth, ApiOperation, ApiQuery } from '@nestjs/swagger';
+import {
+  ApiTags,
+  ApiBearerAuth,
+  ApiOperation,
+  ApiQuery,
+} from '@nestjs/swagger';
 
 @ApiTags('ai-events')
 @ApiBearerAuth()
@@ -13,14 +25,18 @@ export class AiEventsController {
   @Get('detections')
   @ApiOperation({ summary: 'Get recent detections' })
   @ApiQuery({ name: 'limit', required: false, type: Number })
-  getRecentDetections(@Query('limit', new DefaultValuePipe(50), ParseIntPipe) limit: number) {
+  getRecentDetections(
+    @Query('limit', new DefaultValuePipe(50), ParseIntPipe) limit: number,
+  ) {
     return this.aiEventsService.getRecentDetections(limit);
   }
 
   @Get('faces')
   @ApiOperation({ summary: 'Get recent face events' })
   @ApiQuery({ name: 'limit', required: false, type: Number })
-  getRecentFaceEvents(@Query('limit', new DefaultValuePipe(50), ParseIntPipe) limit: number) {
+  getRecentFaceEvents(
+    @Query('limit', new DefaultValuePipe(50), ParseIntPipe) limit: number,
+  ) {
     return this.aiEventsService.getRecentFaceEvents(limit);
   }
 }

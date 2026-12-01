@@ -7,29 +7,47 @@ export function isFireLabel(value: unknown): boolean {
   );
 }
 
-export function hasFireEvidence(payload: any): boolean {
-  const proof = payload?.fire_verification;
+export function hasFireEvidence(payload: unknown): boolean {
+  if (!payload || typeof payload !== 'object') return false;
+  const p = payload as Record<string, unknown>;
+  const rawProof = p.fire_verification;
+  if (!rawProof || typeof rawProof !== 'object') return false;
+  const proof = rawProof as Record<string, unknown>;
+  const frames = proof.frames;
+  const durationMs = proof.duration_ms;
+  const changes = proof.changes;
+  const roiScore = proof.roi_score;
+  const negativeScore = proof.negative_score;
+  const confidence = p.confidence;
+  const timestampMs =
+    typeof p.timestamp === 'string' ? Date.parse(p.timestamp) : NaN;
   return (
-    payload?.fire_verified === true &&
-    proof?.method === 'fire_temporal_roi_v1' &&
-    Number.isInteger(proof.frames) &&
-    proof.frames >= 4 &&
-    Number.isFinite(proof.duration_ms) &&
-    proof.duration_ms >= 600 &&
-    Number.isInteger(proof.changes) &&
-    proof.changes >= 2 &&
-    proof.changes < proof.frames &&
-    Number.isFinite(proof.roi_score) &&
-    proof.roi_score >= 0.7 &&
-    proof.roi_score <= 1 &&
-    Number.isFinite(proof.negative_score) &&
-    proof.negative_score >= 0 &&
-    proof.negative_score <= 1 &&
-    proof.roi_score - proof.negative_score >= 0.15 &&
-    Number.isFinite(payload.confidence) &&
-    payload.confidence >= 0.65 &&
-    payload.confidence <= 1 &&
-    Number.isFinite(Date.parse(payload.timestamp)) &&
-    Math.abs(Date.now() - Date.parse(payload.timestamp)) <= 60000
+    p.fire_verified === true &&
+    proof.method === 'fire_temporal_roi_v1' &&
+    typeof frames === 'number' &&
+    Number.isInteger(frames) &&
+    frames >= 4 &&
+    typeof durationMs === 'number' &&
+    Number.isFinite(durationMs) &&
+    durationMs >= 600 &&
+    typeof changes === 'number' &&
+    Number.isInteger(changes) &&
+    changes >= 2 &&
+    changes < frames &&
+    typeof roiScore === 'number' &&
+    Number.isFinite(roiScore) &&
+    roiScore >= 0.7 &&
+    roiScore <= 1 &&
+    typeof negativeScore === 'number' &&
+    Number.isFinite(negativeScore) &&
+    negativeScore >= 0 &&
+    negativeScore <= 1 &&
+    roiScore - negativeScore >= 0.15 &&
+    typeof confidence === 'number' &&
+    Number.isFinite(confidence) &&
+    confidence >= 0.65 &&
+    confidence <= 1 &&
+    Number.isFinite(timestampMs) &&
+    Math.abs(Date.now() - timestampMs) <= 60000
   );
 }

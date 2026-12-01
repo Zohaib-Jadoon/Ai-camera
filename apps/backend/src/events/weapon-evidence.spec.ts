@@ -55,23 +55,27 @@ describe('weapon alert boundary', () => {
       expect(isWeaponLabel(value)).toBe(false);
   });
   it('rejects legacy weapon events in both gateway paths before broadcasting', async () => {
-    const gateway: any = Object.create(EventsGateway.prototype);
+    const gateway = Object.create(EventsGateway.prototype) as {
+      verifyAiEngine: () => boolean;
+      logger: { debug: jest.Mock; warn: jest.Mock; log: jest.Mock };
+      server: { emit: jest.Mock };
+      alertsService: { create: jest.Mock };
+      handleDetection: (client: unknown, data: unknown) => Promise<void>;
+      handleThreatAlert: (client: unknown, data: unknown) => void;
+    };
     gateway.verifyAiEngine = () => true;
     gateway.logger = { debug: jest.fn(), warn: jest.fn(), log: jest.fn() };
     gateway.server = { emit: jest.fn() };
     gateway.alertsService = { create: jest.fn().mockResolvedValue({}) };
     await gateway.handleDetection({}, { ...payload(), object_type: 'gun' });
-    await gateway.handleThreatAlert(
-      {},
-      { ...payload(), weapon_verified: false },
-    );
-    await gateway.handleThreatAlert(
+    gateway.handleThreatAlert({}, { ...payload(), weapon_verified: false });
+    gateway.handleThreatAlert(
       {},
       { object_type: 'toy gun', alert_type: 'WEAPON_DETECTED' },
     );
     expect(gateway.server.emit).not.toHaveBeenCalled();
     expect(gateway.alertsService.create).not.toHaveBeenCalled();
-    await gateway.handleThreatAlert({}, payload());
+    gateway.handleThreatAlert({}, payload());
     expect(gateway.server.emit).toHaveBeenCalledTimes(1);
     expect(gateway.alertsService.create).toHaveBeenCalledTimes(1);
   });

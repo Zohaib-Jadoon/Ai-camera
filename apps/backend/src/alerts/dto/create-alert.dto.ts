@@ -13,6 +13,14 @@ export class CreateAlertDto {
   @IsNotEmpty()
   alert_type: string;
 
+  @ApiProperty({
+    description: 'Optional human-readable alert message',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  message?: string;
+
   @ApiProperty({ description: 'Camera ID', required: false })
   @IsString()
   @IsOptional()

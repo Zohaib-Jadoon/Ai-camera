@@ -4,7 +4,15 @@ import { Server } from 'socket.io';
 import { io, Socket } from 'socket.io-client';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
+import { PrismaService } from '../prisma/prisma.service';
 import { installSocketAuthentication } from './socket-auth';
+
+interface AdmittedSocket {
+  data: {
+    user?: { role: string };
+    authenticatedEngine?: boolean;
+  };
+}
 
 describe('Socket.IO admission with real connections', () => {
   const config = new ConfigService({
@@ -16,27 +24,22 @@ describe('Socket.IO admission with real connections', () => {
   let server: Server;
   let clients: Socket[];
   let url: string;
-  let db: any;
-  let admitted: jest.Mock;
+  let findUnique: jest.Mock;
+  let admitted: jest.Mock<void, [AdmittedSocket]>;
 
   beforeEach(async () => {
     http = createServer();
     server = new Server(http);
     clients = [];
-    db = {
-      user: {
-        findUnique: jest
-          .fn()
-          .mockResolvedValue({
-            id: 'operator',
-            email: 'op@example.invalid',
-            role: 'VIEWER',
-            isActive: true,
-          }),
-      },
-    };
+    findUnique = jest.fn().mockResolvedValue({
+      id: 'operator',
+      email: 'op@example.invalid',
+      role: 'VIEWER',
+      isActive: true,
+    });
+    const db = { user: { findUnique } } as unknown as PrismaService;
     installSocketAuthentication(server, config, jwt, db);
-    admitted = jest.fn();
+    admitted = jest.fn<void, [AdmittedSocket]>();
     server.on('connection', admitted);
     await new Promise<void>((resolve) => http.listen(0, '127.0.0.1', resolve));
     url = `http://127.0.0.1:${(http.address() as AddressInfo).port}`;
@@ -44,7 +47,9 @@ describe('Socket.IO admission with real connections', () => {
 
   afterEach(async () => {
     clients.forEach((client) => client.disconnect());
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await new Promise<void>((resolve) => {
+      void server.close(() => resolve());
+    });
   });
 
   function connect(auth: Record<string, unknown> = {}) {
@@ -83,7 +88,7 @@ describe('Socket.IO admission with real connections', () => {
     expect(await connect({ token: `Bearer ${token}` }).outcome).toBe(
       'connected',
     );
-    expect(admitted.mock.calls[0][0].data.user.role).toBe('VIEWER');
+    expect(admitted.mock.calls[0][0].data.user?.role).toBe('VIEWER');
   });
 
   it('admits valid engine keys without querying user accounts', async () => {
@@ -91,16 +96,16 @@ describe('Socket.IO admission with real connections', () => {
       await connect({ 'x-ai-engine-key': 'test-only-engine-key' }).outcome,
     ).toBe('connected');
     expect(admitted.mock.calls[0][0].data.authenticatedEngine).toBe(true);
-    expect(db.user.findUnique).not.toHaveBeenCalled();
+    expect(findUnique).not.toHaveBeenCalled();
   });
 
   it.each(['missing', 'inactive', 'unavailable'])(
     'rejects %s accounts',
     async (state) => {
       if (state === 'unavailable')
-        db.user.findUnique.mockRejectedValue(new Error('Database unavailable'));
+        findUnique.mockRejectedValue(new Error('Database unavailable'));
       else
-        db.user.findUnique.mockResolvedValue(
+        findUnique.mockResolvedValue(
           state === 'missing' ? null : { isActive: false },
         );
       expect(
@@ -119,7 +124,7 @@ describe('Socket.IO admission with real connections', () => {
         await connect({ token: jwt.sign({ sub: 'operator' }, options) })
           .outcome,
       ).toBe('Unauthorized');
-      expect(db.user.findUnique).not.toHaveBeenCalled();
+      expect(findUnique).not.toHaveBeenCalled();
     },
   );
 
@@ -129,7 +134,7 @@ describe('Socket.IO admission with real connections', () => {
     const started = new Promise<void>((resolve) => {
       lookupStarted = resolve;
     });
-    db.user.findUnique.mockImplementation(() => {
+    findUnique.mockImplementation(() => {
       lookupStarted();
       return new Promise((resolve) => {
         finishLookup = resolve;

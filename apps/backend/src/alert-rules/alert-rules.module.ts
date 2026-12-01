@@ -5,5 +5,6 @@ import { AlertRulesController } from './alert-rules.controller';
 @Module({
   controllers: [AlertRulesController],
   providers: [AlertRulesService],
+  exports: [AlertRulesService],
 })
 export class AlertRulesModule {}

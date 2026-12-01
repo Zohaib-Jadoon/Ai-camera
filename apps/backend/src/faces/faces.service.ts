@@ -7,22 +7,70 @@ import {
 import { PrismaService } from '../prisma/prisma.service';
 import { UpdatePersonDto } from './dto/create-person.dto';
 
+const MAX_PERSONS_PAGE = 200;
+const MAX_FACE_EVENTS_LIMIT = 200;
+const MAX_SAFE_PHOTO_URL_LENGTH = 2048;
+
 @Injectable()
 export class FacesService {
   private readonly logger = new Logger(FacesService.name);
 
   constructor(private readonly prisma: PrismaService) {}
 
-  async findAllPersons(tag?: string) {
+  /** Avoid returning multi-MB inline base64 data URIs on list/events endpoints. */
+  private sanitizePhotoUrl(photoUrl?: string | null): string | null {
+    if (!photoUrl) return null;
+    if (
+      photoUrl.startsWith('data:') ||
+      photoUrl.length > MAX_SAFE_PHOTO_URL_LENGTH
+    ) {
+      return null;
+    }
+    return photoUrl;
+  }
+
+  async findAllPersons(tag?: string, take = 100, skip = 0) {
+    const safeTake = Math.max(
+      1,
+      Math.min(
+        Number.isFinite(take) ? Math.trunc(take) : 100,
+        MAX_PERSONS_PAGE,
+      ),
+    );
+    const safeSkip = Math.max(0, Number.isFinite(skip) ? Math.trunc(skip) : 0);
     const where = tag ? { tag } : {};
-    return this.prisma.person.findMany({
+    const persons = await this.prisma.person.findMany({
       where,
-      include: {
+      select: {
+        id: true,
+        name: true,
+        tag: true,
+        photo_url: true,
+        alert_message: true,
+        alert_enabled: true,
+        attendance_enabled: true,
+        attendance_timezone: true,
+        shift_start_minute: true,
+        shift_end_minute: true,
+        room_entry_alerts: true,
+        room_exit_alerts: true,
+        room_camera_ids: true,
+        room_cooldown_sec: true,
+        createdAt: true,
+        updatedAt: true,
         _count: { select: { faceEvents: true, faceEmbeddings: true } },
         faceEmbeddings: { select: { id: true } }, // ids only — no giant float[] vectors
       },
       orderBy: { createdAt: 'desc' },
+      take: safeTake,
+      skip: safeSkip,
     });
+
+    return persons.map((person) => ({
+      ...person,
+      has_photo: Boolean(person.photo_url),
+      photo_url: this.sanitizePhotoUrl(person.photo_url),
+    }));
   }
 
   async findOne(id: string) {
@@ -33,7 +81,11 @@ export class FacesService {
       },
     });
     if (!person) throw new NotFoundException(`Person ${id} not found`);
-    return person;
+    return {
+      ...person,
+      has_photo: Boolean(person.photo_url),
+      photo_url: this.sanitizePhotoUrl(person.photo_url),
+    };
   }
 
   async createPerson(data: {
@@ -45,7 +97,11 @@ export class FacesService {
   }) {
     const person = await this.prisma.person.create({ data });
     this.logger.log(`Person created: ${data.name} (${person.id})`);
-    return person;
+    return {
+      ...person,
+      has_photo: Boolean(person.photo_url),
+      photo_url: this.sanitizePhotoUrl(person.photo_url),
+    };
   }
 
   async updatePerson(id: string, data: UpdatePersonDto) {
@@ -57,12 +113,11 @@ export class FacesService {
       Object.entries(data).filter(([, value]) => value !== undefined),
     );
     const next = { ...person, ...changes };
-    const roomPreferencesChanged = [
-      'room_entry_alerts',
-      'room_exit_alerts',
-      'room_camera_ids',
-      'room_cooldown_sec',
-    ].some((key) => data[key] !== undefined);
+    const roomPreferencesChanged =
+      data.room_entry_alerts !== undefined ||
+      data.room_exit_alerts !== undefined ||
+      data.room_camera_ids !== undefined ||
+      data.room_cooldown_sec !== undefined;
     if (
       roomPreferencesChanged &&
       (next.room_entry_alerts || next.room_exit_alerts)
@@ -106,14 +161,24 @@ export class FacesService {
         'Enroll at least one clear face photo before enabling attendance',
       );
     }
-    if (!roomPreferencesChanged)
-      return this.prisma.person.update({ where: { id }, data });
+    if (!roomPreferencesChanged) {
+      const updated = await this.prisma.person.update({ where: { id }, data });
+      return {
+        ...updated,
+        has_photo: Boolean(updated.photo_url),
+        photo_url: this.sanitizePhotoUrl(updated.photo_url),
+      };
+    }
     return this.prisma.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`room:${id}`}))`;
       const updated = await tx.person.update({ where: { id }, data });
       // Preference changes establish a new baseline, never fabricate a departure.
       await tx.personRoomState.deleteMany({ where: { person_id: id } });
-      return updated;
+      return {
+        ...updated,
+        has_photo: Boolean(updated.photo_url),
+        photo_url: this.sanitizePhotoUrl(updated.photo_url),
+      };
     });
   }
 
@@ -159,7 +224,7 @@ export class FacesService {
     embedding: number[],
   ) {
     const vector = this.normalizedEmbedding(embedding);
-    return this.prisma.person.create({
+    const created = await this.prisma.person.create({
       data: {
         ...data,
         photo_url: image,
@@ -170,6 +235,11 @@ export class FacesService {
         _count: { select: { faceEmbeddings: true } },
       },
     });
+    return {
+      ...created,
+      has_photo: Boolean(created.photo_url),
+      photo_url: this.sanitizePhotoUrl(created.photo_url),
+    };
   }
 
   /** Photo and template commit together. Repeated uploads do not accumulate duplicate templates. */
@@ -233,6 +303,13 @@ export class FacesService {
   }
 
   async getFaceEvents(cameraId?: string, limit = 50) {
+    const safeLimit = Math.max(
+      1,
+      Math.min(
+        Number.isFinite(limit) ? Math.trunc(limit) : 50,
+        MAX_FACE_EVENTS_LIMIT,
+      ),
+    );
     const where = cameraId ? { camera_id: cameraId } : {};
     return this.prisma.faceEvent.findMany({
       where,
@@ -241,14 +318,13 @@ export class FacesService {
           select: {
             name: true,
             tag: true,
-            photo_url: true,
             alert_message: true,
           },
         },
         camera: { select: { name: true, location: true } },
       },
       orderBy: { timestamp: 'desc' },
-      take: Math.min(limit, 200),
+      take: safeLimit,
     });
   }
 

@@ -58,7 +58,14 @@ describe('fire alert evidence boundary', () => {
       expect(isFireLabel(value)).toBe(false);
   });
   it('blocks legacy and generic fire events before persistence or broadcasting', async () => {
-    const gateway: any = Object.create(EventsGateway.prototype);
+    const gateway = Object.create(EventsGateway.prototype) as {
+      verifyAiEngine: () => boolean;
+      logger: { debug: jest.Mock; warn: jest.Mock };
+      server: { emit: jest.Mock };
+      alertsService: { create: jest.Mock };
+      handleDetection: (client: unknown, data: unknown) => Promise<void>;
+      handleThreatAlert: (client: unknown, data: unknown) => void;
+    };
     gateway.verifyAiEngine = () => true;
     gateway.logger = { debug: jest.fn(), warn: jest.fn() };
     gateway.server = { emit: jest.fn() };
@@ -71,20 +78,26 @@ describe('fire alert evidence boundary', () => {
       'Lighter Flame',
     ]) {
       await gateway.handleDetection({}, { object_type });
-      await gateway.handleThreatAlert({}, { object_type });
+      gateway.handleThreatAlert({}, { object_type });
     }
-    await gateway.handleThreatAlert(
+    gateway.handleThreatAlert(
       {},
       { object_type: 'red object', alert_type: 'FIRE_DETECTED' },
     );
     expect(gateway.server.emit).not.toHaveBeenCalled();
     expect(gateway.alertsService.create).not.toHaveBeenCalled();
-    await gateway.handleThreatAlert({}, payload());
+    gateway.handleThreatAlert({}, payload());
     expect(gateway.server.emit).toHaveBeenCalledTimes(1);
     expect(gateway.alertsService.create).toHaveBeenCalledTimes(1);
   });
-  it('broadcasts verified danger without waiting for slow persistence', async () => {
-    const gateway: any = Object.create(EventsGateway.prototype);
+  it('broadcasts verified danger without waiting for slow persistence', () => {
+    const gateway = Object.create(EventsGateway.prototype) as {
+      verifyAiEngine: () => boolean;
+      logger: { debug: jest.Mock; warn: jest.Mock };
+      server: { emit: jest.Mock };
+      alertsService: { create: jest.Mock };
+      handleThreatAlert: (client: unknown, data: unknown) => void;
+    };
     gateway.verifyAiEngine = () => true;
     gateway.logger = { debug: jest.fn(), warn: jest.fn() };
     gateway.server = { emit: jest.fn() };
@@ -98,7 +111,7 @@ describe('fire alert evidence boundary', () => {
       ),
     };
     try {
-      await gateway.handleThreatAlert({}, payload());
+      gateway.handleThreatAlert({}, payload());
       expect(gateway.server.emit).toHaveBeenCalledWith(
         'threat_alert',
         expect.objectContaining({ fire_verified: true }),

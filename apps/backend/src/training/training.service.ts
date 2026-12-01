@@ -1,8 +1,17 @@
-import { Injectable, Logger, BadRequestException, NotFoundException } from '@nestjs/common';
-import { EventsGateway } from '../events/events.gateway';
-import * as path from 'path';
+import {
+  BadRequestException,
+  Injectable,
+  Logger,
+  OnModuleDestroy,
+  OnModuleInit,
+  Optional,
+  ServiceUnavailableException,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import * as fs from 'fs';
-import { spawn } from 'child_process';
+import * as path from 'path';
+import { EventsGateway } from '../events/events.gateway';
+import { SOP_NAME_REGEX } from './dto/start-training.dto';
 
 export interface TrainingOptions {
   sop_name: string;
@@ -20,7 +29,13 @@ export interface TrainingOptions {
 
 export interface TrainingProgress {
   sop_name: string;
-  status: 'QUEUED' | 'EXTRACTING' | 'PREPARING' | 'TRAINING' | 'COMPLETED' | 'FAILED';
+  status:
+    | 'QUEUED'
+    | 'EXTRACTING'
+    | 'PREPARING'
+    | 'TRAINING'
+    | 'COMPLETED'
+    | 'FAILED';
   epoch: number;
   total_epochs: number;
   progress_pct: number;
@@ -33,44 +48,169 @@ export interface TrainingProgress {
   updated_at?: number;
 }
 
-@Injectable()
-export class TrainingService {
-  private readonly logger = new Logger(TrainingService.name);
-  private readonly aiEngineDir = path.resolve(__dirname, '../../../ai-engine');
-  private readonly uploadDir = path.join(this.aiEngineDir, 'training_data', 'uploads');
-  private readonly modelsDir = path.join(this.aiEngineDir, 'models');
-  private activeJobs: Map<string, { pid?: number; startedAt: number }> = new Map();
+export interface UploadedDatasetFile {
+  originalname?: string;
+  buffer?: Buffer;
+  path?: string;
+}
 
-  constructor(private readonly eventsGateway: EventsGateway) {
-    if (!fs.existsSync(this.uploadDir)) {
-      fs.mkdirSync(this.uploadDir, { recursive: true });
+export interface TrainedModelEntry {
+  sop_name: string;
+  model_path?: string;
+  map50?: number | null;
+  epochs?: number | null;
+  size_mb?: number;
+  registered_at?: string;
+  notes?: string;
+  [key: string]: unknown;
+}
+
+const SAFE_BASE_MODEL_REGEX = /^[a-zA-Z0-9._-]{1,64}\.pt$/;
+
+@Injectable()
+export class TrainingService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(TrainingService.name);
+  private readonly trainingDataDir: string;
+  private readonly uploadDir: string;
+  private readonly modelsDir: string;
+
+  private readonly progressBySop = new Map<string, TrainingProgress>();
+  private registrySnapshot: Record<string, TrainedModelEntry> = {};
+  private syncedModels: TrainedModelEntry[] = [];
+
+  private readonly onTrainingProgress = (payload: unknown) => {
+    if (!payload || typeof payload !== 'object') return;
+    const progress = payload as Partial<TrainingProgress>;
+    if (
+      typeof progress.sop_name !== 'string' ||
+      !SOP_NAME_REGEX.test(progress.sop_name)
+    ) {
+      return;
     }
-    if (!fs.existsSync(this.modelsDir)) {
-      fs.mkdirSync(this.modelsDir, { recursive: true });
+    const existing = this.progressBySop.get(progress.sop_name);
+    this.progressBySop.set(progress.sop_name, {
+      sop_name: progress.sop_name,
+      status: progress.status ?? existing?.status ?? 'QUEUED',
+      epoch: progress.epoch ?? existing?.epoch ?? 0,
+      total_epochs: progress.total_epochs ?? existing?.total_epochs ?? 30,
+      progress_pct: progress.progress_pct ?? existing?.progress_pct ?? 0,
+      box_loss: progress.box_loss ?? existing?.box_loss ?? 0,
+      cls_loss: progress.cls_loss ?? existing?.cls_loss ?? 0,
+      map50: progress.map50 ?? existing?.map50 ?? 0,
+      message: progress.message ?? existing?.message ?? '',
+      error: progress.error ?? null,
+      logs: progress.logs ?? existing?.logs,
+      updated_at: progress.updated_at ?? Date.now(),
+    });
+  };
+
+  private readonly onSyncRegistry = (payload: unknown) => {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return;
     }
+    const next: Record<string, TrainedModelEntry> = {};
+    for (const [key, entry] of Object.entries(
+      payload as Record<string, unknown>,
+    )) {
+      if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+        next[key] = entry as TrainedModelEntry;
+      }
+    }
+    this.registrySnapshot = next;
+  };
+
+  private readonly onSyncModels = (payload: unknown) => {
+    if (!Array.isArray(payload)) return;
+    this.syncedModels = payload.filter((item): item is TrainedModelEntry =>
+      Boolean(item && typeof item === 'object' && !Array.isArray(item)),
+    );
+  };
+
+  constructor(
+    private readonly eventsGateway: EventsGateway,
+    @Optional() private readonly config?: ConfigService,
+  ) {
+    const defaultRoot = path.resolve(__dirname, '../../../ai-engine');
+    this.trainingDataDir = path.resolve(
+      config?.get<string>('TRAINING_DATA_DIR') ||
+        path.join(defaultRoot, 'training_data'),
+    );
+    this.uploadDir = path.join(this.trainingDataDir, 'uploads');
+    this.modelsDir = path.resolve(
+      config?.get<string>('MODELS_DIR') || path.join(defaultRoot, 'models'),
+    );
+
+    fs.mkdirSync(this.uploadDir, { recursive: true });
+    fs.mkdirSync(this.modelsDir, { recursive: true });
+  }
+
+  onModuleInit(): void {
+    const bus = this.eventsGateway?.streamTestBus;
+    if (!bus) return;
+    bus.on('training_progress', this.onTrainingProgress);
+    bus.on('sync_registry', this.onSyncRegistry);
+    bus.on('sync_models', this.onSyncModels);
+  }
+
+  onModuleDestroy(): void {
+    const bus = this.eventsGateway?.streamTestBus;
+    if (!bus) return;
+    bus.removeListener('training_progress', this.onTrainingProgress);
+    bus.removeListener('sync_registry', this.onSyncRegistry);
+    bus.removeListener('sync_models', this.onSyncModels);
+  }
+
+  private assertValidSopName(sopName: unknown): string {
+    if (typeof sopName !== 'string' || !SOP_NAME_REGEX.test(sopName)) {
+      throw new BadRequestException(
+        'Invalid sop_name: must match ^[a-z0-9_-]{1,64}$',
+      );
+    }
+    return sopName;
   }
 
   /**
-   * Save uploaded ZIP file and initiate training background task.
+   * Save uploaded dataset ZIP safely under TRAINING_DATA_DIR and delegate
+   * training execution to the AI Engine over Socket.IO RPC (no Python spawn in backend).
    */
-  async startTraining(file: any, options: TrainingOptions): Promise<TrainingProgress> {
+  async startTraining(
+    file: UploadedDatasetFile,
+    options: TrainingOptions,
+  ): Promise<TrainingProgress> {
     if (!file) {
       throw new BadRequestException('No dataset ZIP file uploaded');
     }
 
-    const sopName = (options.sop_name || 'custom_sop')
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9_-]/g, '_');
+    const sopName = this.assertValidSopName(options?.sop_name);
 
-    const epochs = Math.max(1, parseInt(String(options.epochs || 30), 10));
-    const batchSize = Math.max(1, parseInt(String(options.batch_size || 16), 10));
+    const parsedEpochs = Number(options.epochs ?? 30);
+    const epochs = Number.isFinite(parsedEpochs)
+      ? Math.max(1, Math.min(Math.trunc(parsedEpochs), 500))
+      : 30;
+    const parsedBatch = Number(options.batch_size ?? 16);
+    const batchSize = Number.isFinite(parsedBatch)
+      ? Math.max(1, Math.min(Math.trunc(parsedBatch), 256))
+      : 16;
+
     const baseModel = options.base_model || 'yolov8n.pt';
-    const generalize = String(options.generalize_weapon).toLowerCase() !== 'false';
+    if (!SAFE_BASE_MODEL_REGEX.test(baseModel)) {
+      throw new BadRequestException('Invalid base_model filename');
+    }
 
-    // Save ZIP to disk
+    const generalize =
+      String(options.generalize_weapon ?? 'true').toLowerCase() !== 'false';
+
+    if (!this.eventsGateway.isAiEngineConnected()) {
+      throw new ServiceUnavailableException(
+        'AI Engine is currently offline or not connected via socket.',
+      );
+    }
+
     const zipFilename = `${sopName}-${Date.now()}.zip`;
-    const zipPath = path.join(this.uploadDir, zipFilename);
+    const zipPath = path.resolve(this.uploadDir, zipFilename);
+    if (!zipPath.startsWith(path.resolve(this.uploadDir) + path.sep)) {
+      throw new BadRequestException('Invalid dataset upload path');
+    }
 
     if (file.buffer) {
       await fs.promises.writeFile(zipPath, file.buffer);
@@ -81,93 +221,11 @@ export class TrainingService {
       throw new BadRequestException('Invalid file format received');
     }
 
-    this.logger.log(`Dataset saved to ${zipPath}. Launching YOLO training for SOP: ${sopName}`);
+    this.logger.log(
+      `Dataset saved to ${zipPath}. Dispatching start_training RPC for SOP: ${sopName}`,
+    );
 
-    // Resolve python executable in ai-engine virtualenv
-    const isWindows = process.platform === 'win32';
-    const venvPython = isWindows
-      ? path.join(this.aiEngineDir, '.venv', 'Scripts', 'python.exe')
-      : path.join(this.aiEngineDir, '.venv', 'bin', 'python');
-
-    const pythonBin = fs.existsSync(venvPython) ? venvPython : (isWindows ? 'python' : 'python3');
-
-    const args = [
-      '-m', 'src.dataset_trainer',
-      '--zip', zipPath,
-      '--sop', sopName,
-      '--epochs', String(epochs),
-      '--batch', String(batchSize),
-      '--model', baseModel,
-    ];
-
-    if (options.sop_title) {
-      args.push('--title', options.sop_title);
-    }
-    if (options.sop_description) {
-      args.push('--description', options.sop_description);
-    }
-    if (options.alert_title) {
-      args.push('--alert-title', options.alert_title);
-    }
-    if (options.alert_message) {
-      args.push('--alert-message', options.alert_message);
-    }
-    if (options.alert_severity) {
-      args.push('--alert-severity', options.alert_severity);
-    }
-    if (options.target_class) {
-      args.push('--target-class', options.target_class);
-    }
-    if (generalize) {
-      args.push('--generalize-weapon');
-    }
-
-    const child = spawn(pythonBin, args, {
-      cwd: this.aiEngineDir,
-      stdio: 'pipe',
-      detached: false,
-    });
-
-    this.activeJobs.set(sopName, { pid: child.pid, startedAt: Date.now() });
-
-    // Stream logs to training.log in the SOP folder
-    const sopFolder = path.join(this.aiEngineDir, 'training_data', sopName);
-    if (!fs.existsSync(sopFolder)) {
-      fs.mkdirSync(sopFolder, { recursive: true });
-    }
-    const logPath = path.join(sopFolder, 'training.log');
-    const logStream = fs.createWriteStream(logPath, { flags: 'a' });
-
-    child.stdout.pipe(logStream);
-    child.stderr.pipe(logStream);
-
-    child.on('error', (err) => {
-      this.logger.error(`Failed to launch training subprocess for ${sopName}: ${err.message}`);
-      this.writeProgressFile(sopName, {
-        sop_name: sopName,
-        status: 'FAILED',
-        epoch: 0,
-        total_epochs: epochs,
-        progress_pct: 0,
-        box_loss: 0,
-        cls_loss: 0,
-        map50: 0,
-        message: `Failed to launch training: ${err.message}`,
-        error: err.message,
-      });
-      this.activeJobs.delete(sopName);
-    });
-
-    child.on('close', (code) => {
-      this.logger.log(`Training subprocess for ${sopName} exited with code ${code}`);
-      this.activeJobs.delete(sopName);
-      if (code === 0) {
-        // Notify AI Engine that a new model was trained
-        this.eventsGateway.emitToAiEngines('request_registry', {});
-      }
-    });
-
-    return {
+    const initialProgress: TrainingProgress = {
       sop_name: sopName,
       status: 'QUEUED',
       epoch: 0,
@@ -176,47 +234,75 @@ export class TrainingService {
       box_loss: 0,
       cls_loss: 0,
       map50: 0,
-      message: 'Training job launched in background.',
+      message: 'Training job queued on AI Engine.',
+      updated_at: Date.now(),
     };
+    this.progressBySop.set(sopName, initialProgress);
+
+    this.eventsGateway.emitToAiEngines('start_training', {
+      sop_name: sopName,
+      zip_path: zipPath,
+      zip_filename: zipFilename,
+      epochs,
+      batch_size: batchSize,
+      base_model: baseModel,
+      generalize_weapon: generalize,
+      sop_title: options.sop_title,
+      sop_description: options.sop_description,
+      alert_title: options.alert_title,
+      alert_message: options.alert_message,
+      alert_severity: options.alert_severity,
+      target_class: options.target_class,
+    });
+
+    return initialProgress;
   }
 
   /**
-   * Get real-time progress, metrics, and logs for an SOP training job.
+   * Return live progress tracked via Socket RPC (`training_progress`), falling
+   * back to shared volume metadata when mounted.
    */
   async getStatus(sopName: string): Promise<TrainingProgress> {
-    const cleanSop = sopName.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_');
-    const sopFolder = path.join(this.aiEngineDir, 'training_data', cleanSop);
+    const cleanSop = this.assertValidSopName(sopName);
+    const live = this.progressBySop.get(cleanSop);
+
+    const sopFolder = path.resolve(this.trainingDataDir, cleanSop);
+    if (!sopFolder.startsWith(this.trainingDataDir + path.sep)) {
+      throw new BadRequestException('Invalid SOP directory');
+    }
     const progressFile = path.join(sopFolder, 'progress.json');
     const logFile = path.join(sopFolder, 'training.log');
 
-    let progress: TrainingProgress = {
-      sop_name: cleanSop,
-      status: 'QUEUED',
-      epoch: 0,
-      total_epochs: 30,
-      progress_pct: 0,
-      box_loss: 0,
-      cls_loss: 0,
-      map50: 0,
-      message: 'Waiting for training to start...',
-    };
+    let progress: TrainingProgress = live
+      ? { ...live }
+      : {
+          sop_name: cleanSop,
+          status: 'QUEUED',
+          epoch: 0,
+          total_epochs: 30,
+          progress_pct: 0,
+          box_loss: 0,
+          cls_loss: 0,
+          map50: 0,
+          message: 'Waiting for training to start...',
+        };
 
-    if (fs.existsSync(progressFile)) {
+    if (!live && fs.existsSync(progressFile)) {
       try {
         const raw = await fs.promises.readFile(progressFile, 'utf-8');
-        progress = { ...progress, ...JSON.parse(raw) };
-      } catch (e) {
+        const parsed = JSON.parse(raw) as Partial<TrainingProgress>;
+        progress = { ...progress, ...parsed };
+      } catch {
         this.logger.warn(`Could not parse progress.json for ${cleanSop}`);
       }
     }
 
-    // Attach latest log tail
-    if (fs.existsSync(logFile)) {
+    if (!progress.logs && fs.existsSync(logFile)) {
       try {
         const logContent = await fs.promises.readFile(logFile, 'utf-8');
         const lines = logContent.split(/\r?\n/).filter(Boolean);
-        progress.logs = lines.slice(-60); // last 60 lines
-      } catch (e) {
+        progress.logs = lines.slice(-60);
+      } catch {
         progress.logs = [];
       }
     }
@@ -225,34 +311,60 @@ export class TrainingService {
   }
 
   /**
-   * List all registered and available trained models.
+   * List registered models using synced registry state and/or shared models volume.
    */
-  async listModels(): Promise<any[]> {
-    const registryPath = path.join(this.modelsDir, 'registry.json');
-    let registryData: Record<string, any> = {};
+  async listModels(): Promise<TrainedModelEntry[]> {
+    if (
+      Object.keys(this.registrySnapshot).length === 0 &&
+      this.eventsGateway.isAiEngineConnected()
+    ) {
+      this.eventsGateway.emitToAiEngines('request_registry', {});
+    }
 
-    if (fs.existsSync(registryPath)) {
-      try {
-        const raw = await fs.promises.readFile(registryPath, 'utf-8');
-        registryData = JSON.parse(raw);
-      } catch (e) {
-        this.logger.warn(`Failed to read registry.json: ${e}`);
+    const modelsMap = new Map<string, TrainedModelEntry>();
+
+    for (const entry of Object.values(this.registrySnapshot)) {
+      if (entry?.sop_name) {
+        modelsMap.set(entry.sop_name, entry);
+      }
+    }
+    for (const entry of this.syncedModels) {
+      if (entry?.sop_name && !modelsMap.has(entry.sop_name)) {
+        modelsMap.set(entry.sop_name, entry);
       }
     }
 
-    // Also scan for any existing .pt files
-    const ptFiles = fs.existsSync(this.modelsDir)
-      ? (await fs.promises.readdir(this.modelsDir)).filter((f) => f.endsWith('.pt'))
-      : [];
+    const registryPath = path.join(this.modelsDir, 'registry.json');
+    if (fs.existsSync(registryPath)) {
+      try {
+        const raw = await fs.promises.readFile(registryPath, 'utf-8');
+        const diskRegistry = JSON.parse(raw) as Record<
+          string,
+          TrainedModelEntry
+        >;
+        for (const entry of Object.values(diskRegistry)) {
+          if (entry?.sop_name && !modelsMap.has(entry.sop_name)) {
+            modelsMap.set(entry.sop_name, entry);
+          }
+        }
+      } catch (err) {
+        this.logger.warn(
+          `Failed to read registry.json: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
 
-    const modelsList = Object.values(registryData);
+    const ptFiles = fs.existsSync(this.modelsDir)
+      ? (await fs.promises.readdir(this.modelsDir)).filter((f) =>
+          f.endsWith('.pt'),
+        )
+      : [];
 
     for (const pt of ptFiles) {
       const sop = pt.replace(/\.pt$/, '');
-      const existing = modelsList.find((m: any) => m.sop_name === sop);
-      if (!existing) {
+      if (!modelsMap.has(sop)) {
         const stat = await fs.promises.stat(path.join(this.modelsDir, pt));
-        modelsList.push({
+        modelsMap.set(sop, {
           sop_name: sop,
           model_path: path.join(this.modelsDir, pt),
           map50: null,
@@ -264,27 +376,28 @@ export class TrainingService {
       }
     }
 
-    return modelsList;
+    return Array.from(modelsMap.values());
   }
 
   /**
    * Hot-swap camera AI detector to use the specified SOP's model.
    */
-  async deployModel(sopName: string): Promise<{ ok: boolean; message: string }> {
-    const cleanSop = sopName.trim().toLowerCase();
+  deployModel(sopName: string): { ok: boolean; message: string } {
+    const cleanSop = this.assertValidSopName(sopName);
     this.logger.log(`Triggering hot-deploy for model SOP: ${cleanSop}`);
 
     if (!this.eventsGateway.isAiEngineConnected()) {
-      throw new BadRequestException('AI Engine is currently offline or not connected via socket.');
+      throw new ServiceUnavailableException(
+        'AI Engine is currently offline or not connected via socket.',
+      );
     }
 
-    this.eventsGateway.emitToAiEngines('request_model_swap', { sop_name: cleanSop });
-    return { ok: true, message: `Hot-swap request sent to AI Engine for SOP: ${cleanSop}` };
-  }
-
-  private writeProgressFile(sopName: string, data: TrainingProgress) {
-    const sopFolder = path.join(this.aiEngineDir, 'training_data', sopName);
-    if (!fs.existsSync(sopFolder)) fs.mkdirSync(sopFolder, { recursive: true });
-    fs.writeFileSync(path.join(sopFolder, 'progress.json'), JSON.stringify(data, null, 2));
+    this.eventsGateway.emitToAiEngines('request_model_swap', {
+      sop_name: cleanSop,
+    });
+    return {
+      ok: true,
+      message: `Hot-swap request sent to AI Engine for SOP: ${cleanSop}`,
+    };
   }
 }

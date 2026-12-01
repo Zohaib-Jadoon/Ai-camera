@@ -8,7 +8,12 @@ import { PrismaModule } from '../prisma/prisma.module';
 import { StorageModule } from '../storage/storage.module';
 
 @Module({
-  imports: [PrismaModule, ScheduleModule.forRoot(), ConfigModule, StorageModule],
+  imports: [
+    PrismaModule,
+    ScheduleModule.forRoot(),
+    ConfigModule,
+    StorageModule,
+  ],
   providers: [RecordingService, RecordingScheduler],
   controllers: [RecordingController],
   exports: [RecordingService],

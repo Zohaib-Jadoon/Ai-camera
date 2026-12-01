@@ -8,8 +8,6 @@ import {
   Query,
   Param,
   UseGuards,
-  DefaultValuePipe,
-  ParseIntPipe,
   HttpCode,
   HttpStatus,
   BadRequestException,
@@ -24,17 +22,14 @@ import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { RolesGuard } from '../auth/roles.guard';
 import { Roles } from '../auth/roles.decorator';
 import { Role } from '@prisma/client';
-import {
-  ApiTags,
-  ApiBearerAuth,
-  ApiOperation,
-  ApiQuery,
-} from '@nestjs/swagger';
+import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 import {
   CreatePersonDto,
   UpdatePersonDto,
   AddEmbeddingDto,
   FaceImageDto,
+  FindPersonsQueryDto,
+  FindFaceEventsQueryDto,
 } from './dto/create-person.dto';
 import { EventsGateway } from '../events/events.gateway';
 
@@ -52,10 +47,13 @@ export class FacesController {
   ) {}
 
   @Get('persons')
-  @ApiOperation({ summary: 'List known persons' })
-  @ApiQuery({ name: 'tag', required: false })
-  findAllPersons(@Query('tag') tag?: string) {
-    return this.facesService.findAllPersons(tag);
+  @ApiOperation({ summary: 'List known persons (paginated)' })
+  findAllPersons(@Query() query: FindPersonsQueryDto) {
+    return this.facesService.findAllPersons(
+      query.tag,
+      query.take ?? query.limit ?? 100,
+      query.skip ?? 0,
+    );
   }
 
   @Get('persons/:id')
@@ -160,8 +158,11 @@ export class FacesController {
   private async extractEnrollment(imageB64: string): Promise<number[]> {
     try {
       return await this.eventsGateway.extractFaceEmbedding(imageB64);
-    } catch (err: any) {
-      const msg: string = err?.message || 'Failed to extract face embedding';
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Failed to extract face embedding';
       if (
         msg.includes('not connected') ||
         msg.includes('AI Engine') ||
@@ -183,13 +184,8 @@ export class FacesController {
 
   @Get('events')
   @ApiOperation({ summary: 'Get face recognition events' })
-  @ApiQuery({ name: 'cameraId', required: false })
-  @ApiQuery({ name: 'limit', required: false, type: Number })
-  getFaceEvents(
-    @Query('cameraId') cameraId?: string,
-    @Query('limit', new DefaultValuePipe(50), ParseIntPipe) limit?: number,
-  ) {
-    return this.facesService.getFaceEvents(cameraId, limit);
+  getFaceEvents(@Query() query: FindFaceEventsQueryDto) {
+    return this.facesService.getFaceEvents(query.cameraId, query.limit ?? 50);
   }
 
   @Get('unknown')

@@ -1,15 +1,57 @@
+import { PrismaService } from '../prisma/prisma.service';
 import { PeopleOperationsService } from './people-operations.service';
 import { UpdatePersonDto } from '../faces/dto/create-person.dto';
 import { UpdateCameraDto } from '../camera/dto/update-camera.dto';
 import { validate } from 'class-validator';
 
+interface MockPersonConfig {
+  id: string;
+  name: string;
+  room_entry_alerts: boolean;
+  room_exit_alerts: boolean;
+  room_camera_ids: string[];
+  room_cooldown_sec: number;
+}
+
+interface MockRoomCamera {
+  id: string;
+  name: string;
+  face_enabled: boolean;
+  face_match_threshold: number;
+  movement_role: string;
+  group_id: string;
+  group: { id: string; name: string } | null;
+}
+
+interface MockRoomState {
+  last_seen: Date;
+  changed_at: Date;
+  room_id: string;
+  inside: boolean;
+  [key: string]: unknown;
+}
+
+interface MockRoomDb {
+  $executeRaw: jest.Mock;
+  $transaction: jest.Mock;
+  person: { findUnique: jest.Mock };
+  camera: { findUnique: jest.Mock };
+  personRoomState: {
+    findUnique: jest.Mock;
+    upsert: jest.Mock;
+    update: jest.Mock;
+  };
+  personRoomMovement: { create: jest.Mock; update: jest.Mock };
+  alert: { create: jest.Mock };
+}
+
 describe('named room observations', () => {
-  let db: any,
-    service: PeopleOperationsService,
-    person: any,
-    cameras: any,
-    state: any,
-    payload: any;
+  let db: MockRoomDb;
+  let service: PeopleOperationsService;
+  let person: MockPersonConfig;
+  let cameras: Record<string, MockRoomCamera>;
+  let state: MockRoomState | null;
+  let payload: Parameters<PeopleOperationsService['observeRoomFace']>[0];
   const now = new Date('2026-09-14T10:00:00Z');
   beforeEach(() => {
     jest.useFakeTimers().setSystemTime(now);
@@ -21,7 +63,11 @@ describe('named room observations', () => {
       room_camera_ids: ['a', 'b', 'exit'],
       room_cooldown_sec: 10,
     };
-    const camera = (id: string, room: string, role = 'INSIDE') => ({
+    const makeCamera = (
+      id: string,
+      room: string,
+      role = 'INSIDE',
+    ): MockRoomCamera => ({
       id,
       name: id,
       face_enabled: true,
@@ -31,37 +77,54 @@ describe('named room observations', () => {
       group: { id: room, name: `Room ${room}` },
     });
     cameras = {
-      a: camera('a', 'A'),
-      b: camera('b', 'B'),
-      exit: camera('exit', 'A', 'EXIT'),
+      a: makeCamera('a', 'A'),
+      b: makeCamera('b', 'B'),
+      exit: makeCamera('exit', 'A', 'EXIT'),
     };
     state = null;
+    const movementCreate: jest.Mock<
+      Promise<Record<string, unknown>>,
+      [{ data: Record<string, unknown> }]
+    > = jest.fn(({ data }: { data: Record<string, unknown> }) =>
+      Promise.resolve({
+        id: `m${movementCreate.mock.calls.length}`,
+        ...data,
+      }),
+    );
     db = {
       $executeRaw: jest.fn(),
-      person: { findUnique: jest.fn(async () => person) },
-      camera: { findUnique: jest.fn(async ({ where }) => cameras[where.id]) },
+      $transaction: jest.fn(),
+      person: { findUnique: jest.fn(() => Promise.resolve(person)) },
+      camera: {
+        findUnique: jest.fn(({ where }: { where: { id: string } }) =>
+          Promise.resolve(cameras[where.id]),
+        ),
+      },
       personRoomState: {
-        findUnique: jest.fn(async () => state),
-        upsert: jest.fn(async ({ create }) => {
+        findUnique: jest.fn(() => Promise.resolve(state)),
+        upsert: jest.fn(({ create }: { create: MockRoomState }) => {
           state = create;
+          return Promise.resolve();
         }),
-        update: jest.fn(async ({ data }) => {
-          state = { ...state, ...data };
+        update: jest.fn(({ data }: { data: Partial<MockRoomState> }) => {
+          state = { ...(state as MockRoomState), ...data };
+          return Promise.resolve();
         }),
       },
       personRoomMovement: {
-        create: jest.fn(async ({ data }) => ({
-          id: `m${db.personRoomMovement.create.mock.calls.length}`,
-          ...data,
-        })),
+        create: movementCreate,
         update: jest.fn(),
       },
       alert: {
-        create: jest.fn(async ({ data }) => ({ id: 'alert', ...data })),
+        create: jest.fn(({ data }: { data: Record<string, unknown> }) =>
+          Promise.resolve({ id: 'alert', ...data }),
+        ),
       },
     };
-    db.$transaction = jest.fn((callback) => callback(db));
-    service = new PeopleOperationsService(db);
+    db.$transaction = jest.fn((callback: (tx: MockRoomDb) => unknown) =>
+      callback(db),
+    );
+    service = new PeopleOperationsService(db as unknown as PrismaService);
     payload = {
       person_id: 'p',
       person_name: 'Untrusted name',
@@ -74,11 +137,15 @@ describe('named room observations', () => {
     };
   });
   afterEach(() => jest.useRealTimers());
-  const later = (p: any, camera: string, seconds = 15) => ({
+  const later = (
+    p: Parameters<PeopleOperationsService['observeRoomFace']>[0],
+    camera: string,
+    seconds = 15,
+  ) => ({
     ...p,
     camera_id: camera,
     timestamp: new Date(
-      new Date(p.timestamp).getTime() + seconds * 1000,
+      new Date(String(p.timestamp)).getTime() + seconds * 1000,
     ).toISOString(),
   });
   it('uses stored names and labels first sightings as inferred, independent of attendance', async () => {
@@ -150,7 +217,7 @@ describe('named room observations', () => {
     expect(result[0].message).toContain(
       'left Room A (inferred: now seen in Room B',
     );
-    expect(state.room_id).toBe('B');
+    expect(state?.room_id).toBe('B');
   });
   it('only notifies enabled directions while retaining movement evidence', async () => {
     person.room_entry_alerts = false;
@@ -161,6 +228,7 @@ describe('named room observations', () => {
   });
   it('does not infer departures from old or remapped room state', async () => {
     await service.observeRoomFace(payload);
+    if (!state) throw new Error('Expected room state to exist');
     state.last_seen = new Date(now.getTime() - 700000);
     state.changed_at = state.last_seen;
     const result = await service.observeRoomFace(later(payload, 'b'));
@@ -182,7 +250,7 @@ describe('named room observations', () => {
     expect(await service.observeRoomFace(later(payload, 'exit', 30))).toEqual(
       [],
     );
-    expect(state.inside).toBe(false);
+    expect(state?.inside).toBe(false);
   });
   it('does not fabricate an exit when no new camera sighting arrives', async () => {
     await service.observeRoomFace(payload);

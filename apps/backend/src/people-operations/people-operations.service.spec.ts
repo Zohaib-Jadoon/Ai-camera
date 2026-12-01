@@ -1,3 +1,4 @@
+import { PrismaService } from '../prisma/prisma.service';
 import { PeopleOperationsService } from './people-operations.service';
 import { attendanceDays } from './attendance-time';
 import { validate } from 'class-validator';
@@ -36,10 +37,26 @@ describe('attendance calendar', () => {
   });
 });
 
+interface MockAttendanceDb {
+  person: { findUnique: jest.Mock };
+  camera: { findUnique: jest.Mock; findMany: jest.Mock };
+  attendanceReceipt: { createMany: jest.Mock };
+  attendanceRecord: {
+    findUnique: jest.Mock;
+    create: jest.Mock;
+    update: jest.Mock;
+    updateMany: jest.Mock;
+  };
+  personCountSample: { createMany: jest.Mock };
+  personJourney: { createMany: jest.Mock };
+  $executeRaw: jest.Mock;
+  $transaction: jest.Mock;
+}
+
 describe('people operations', () => {
-  let db: any;
+  let db: MockAttendanceDb;
   let service: PeopleOperationsService;
-  let payload: any;
+  let payload: Parameters<PeopleOperationsService['observeFace']>[0];
   beforeEach(() => {
     db = {
       person: {
@@ -73,9 +90,12 @@ describe('people operations', () => {
       personCountSample: { createMany: jest.fn() },
       personJourney: { createMany: jest.fn() },
       $executeRaw: jest.fn(),
+      $transaction: jest.fn(),
     };
-    db.$transaction = jest.fn((callback) => callback(db));
-    service = new PeopleOperationsService(db);
+    db.$transaction = jest.fn((callback: (tx: MockAttendanceDb) => unknown) =>
+      callback(db),
+    );
+    service = new PeopleOperationsService(db as unknown as PrismaService);
     payload = {
       camera_id: 'camera',
       person_id: 'person',
@@ -89,13 +109,18 @@ describe('people operations', () => {
   it('creates daily and shift records from eligible enrolled face observations', async () => {
     await service.observeFace(payload);
     expect(db.attendanceRecord.create).toHaveBeenCalledTimes(2);
-    expect(db.attendanceRecord.create.mock.calls[0][0].data).toMatchObject({
+    const firstCreateArg = (
+      db.attendanceRecord.create.mock.calls[0] as [
+        { data: Record<string, unknown> },
+      ]
+    )[0];
+    expect(firstCreateArg.data).toMatchObject({
       mode: 'DAILY',
       camera_ids: ['camera'],
     });
     expect(db.$executeRaw).toHaveBeenCalled();
   });
-  it.each(['confirmed', 'quality_ok', 'is_known'])(
+  it.each(['confirmed', 'quality_ok', 'is_known'] as const)(
     'rejects missing %s evidence',
     async (field) => {
       await service.observeFace({ ...payload, [field]: false });
@@ -127,8 +152,13 @@ describe('people operations', () => {
       camera_ids: ['other'],
     });
     await service.observeFace(payload);
-    expect(db.attendanceRecord.update.mock.calls[0][0].data).toMatchObject({
-      first_seen: new Date(payload.timestamp),
+    const firstUpdateArg = (
+      db.attendanceRecord.update.mock.calls[0] as [
+        { data: Record<string, unknown> },
+      ]
+    )[0];
+    expect(firstUpdateArg.data).toMatchObject({
+      first_seen: new Date(String(payload.timestamp)),
       review_status: 'PENDING',
       reviewed_by: null,
       revision: { increment: 1 },
@@ -194,5 +224,37 @@ describe('people operations', () => {
       face_min_pixels: 0,
     });
     expect(await validate(dto)).toHaveLength(4);
+  });
+
+  it('serializes concurrent observeFace calls for the same person_id', async () => {
+    const events: string[] = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let txCount = 0;
+
+    db.$transaction = jest.fn(
+      async (callback: (tx: unknown) => Promise<void>) => {
+        const idx = ++txCount;
+        events.push(`start-${idx}`);
+        if (idx === 1) await firstGate;
+        await callback(db);
+        events.push(`end-${idx}`);
+      },
+    );
+
+    const p1 = service.observeFace(payload);
+    const p2 = service.observeFace({
+      ...payload,
+      timestamp: new Date(Date.now() + 1000).toISOString(),
+    });
+
+    await new Promise((r) => setImmediate(r));
+    expect(events).toEqual(['start-1']);
+
+    releaseFirst();
+    await Promise.all([p1, p2]);
+    expect(events).toEqual(['start-1', 'end-1', 'start-2', 'end-2']);
   });
 });
