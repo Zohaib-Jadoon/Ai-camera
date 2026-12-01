@@ -15,6 +15,7 @@ def main():
     parser.add_argument('--preview')
     parser.add_argument('--crop', type=int, nargs=4)
     parser.add_argument('--checkpoint')
+    parser.add_argument('--checkpoint-sha256')
     parser.add_argument('--specialist')
     parser.add_argument('--sha256')
     parser.add_argument('--size', type=int, choices=[640, 960, 1280], default=640)
@@ -56,28 +57,13 @@ def main():
         from src.weapon_specialist import WeaponSpecialist
         specialist = WeaponSpecialist(args.specialist, args.sha256, detector.device)
     if args.checkpoint:
-        # Third-party weights may contain pickle globals. Allow installed neural
-        # network classes only; never execute checkpoint-supplied Python code.
-        import importlib
-        import torch
-        from ultralytics import YOLO
-        allowed = []
-        for name in torch.serialization.get_unsafe_globals_in_checkpoint(args.checkpoint):
-            module, attr = name.rsplit('.', 1)
-            if module == 'builtins' and attr in {'set', 'slice'}:
-                obj = getattr(importlib.import_module(module), attr)
-            elif module.startswith(('torch.nn.modules.', 'ultralytics.nn.modules.', 'ultralytics.nn.tasks')):
-                obj = getattr(importlib.import_module(module), attr)
-                if not isinstance(obj, type) or not issubclass(obj, torch.nn.Module):
-                    raise RuntimeError(f'Untrusted checkpoint global: {name}')
-            else:
-                raise RuntimeError(f'Untrusted checkpoint global: {name}')
-            allowed.append(obj)
-        with torch.serialization.safe_globals(allowed):
-            checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=True)
-        network = checkpoint['ema'] if checkpoint.get('ema') is not None else checkpoint['model']
-        candidate = YOLO('yolov8n.yaml')
-        candidate.model, candidate.task = network.float().eval(), 'detect'
+        from src.weapon_specialist import load_safe_yolo_checkpoint
+        ckpt_sha = args.checkpoint_sha256 or (args.sha256 if not args.specialist else None)
+        candidate = load_safe_yolo_checkpoint(
+            args.checkpoint,
+            expected_sha256=ckpt_sha,
+            require_sha256=True,
+        )
     else:
         candidate = None
     gate = WeaponGate()
@@ -101,13 +87,16 @@ def main():
             frame = frame[y1:y2, x1:x2]
         h, w = frame.shape[:2]
         resized = cv2.resize(frame, (args.size, max(1, int(h * args.size / w))))
+        sx = w / resized.shape[1]
+        sy = h / resized.shape[0]
         detections = detector.detect(resized)
         if detector.last_error:
             raise RuntimeError(f'Inference failed at {seconds:.3f}s: {detector.last_error}')
         if specialist:
             detections = [d for d in detections if d['object_type'] != 'weapon'] + specialist.detect(resized)
         for det in detections:
-            det['box'] = [v * w / args.size for v in det['box']]
+            x1, y1, x2, y2 = det['box']
+            det['box'] = [x1 * sx, y1 * sy, x2 * sx, y2 * sy]
         evidence = []
         def check(image, det):
             proof = specialist.crosscheck(image, det, detector) if specialist else detector.crosscheck_weapon(image, det)
@@ -120,7 +109,8 @@ def main():
         if candidate:
             result = candidate.predict(resized, imgsz=args.size, conf=.1, device=detector.device, verbose=False)[0]
             row['candidate'] = [{'label': result.names[int(b.cls[0])], 'confidence': round(float(b.conf[0]), 3),
-                                 'box': [round(float(v) * w / args.size, 1) for v in b.xyxy[0]]} for b in result.boxes]
+                                 'box': [round(float(b.xyxy[0][0]) * sx, 1), round(float(b.xyxy[0][1]) * sy, 1),
+                                         round(float(b.xyxy[0][2]) * sx, 1), round(float(b.xyxy[0][3]) * sy, 1)]} for b in result.boxes]
         records.append(row)
     cap.release()
     report = {'video': Path(args.video).name, 'duration_sec': count / fps, 'sampled_frames': len(records), 'size': args.size,

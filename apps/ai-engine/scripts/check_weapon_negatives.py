@@ -17,13 +17,16 @@ for path in sys.argv[1:]:
     if frame is None:
         raise RuntimeError('Cannot read negative image')
     h, w = frame.shape[:2]
-    small = cv2.resize(frame, (640, int(h*640/w)))
+    small = cv2.resize(frame, (640, max(1, int(h * 640 / w))))
     general = base.detect(small)
     if base.last_error:
         raise RuntimeError('General verifier unavailable')
     detections = [d for d in general if d['object_type'] != 'weapon'] + specialist.detect(small)
+    sx = w / small.shape[1]
+    sy = h / small.shape[0]
     for d in detections:
-        d['box'] = [v*w/640 for v in d['box']]
+        x1, y1, x2, y2 = d['box']
+        d['box'] = [x1 * sx, y1 * sy, x2 * sx, y2 * sy]
     gate = WeaponGate()
     any_verified = False
     for i in range(12):

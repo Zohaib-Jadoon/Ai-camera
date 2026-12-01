@@ -3,6 +3,7 @@ Input: RGB ImageNet-normalized NCHW [1,3,256,128]. Output: embedding [1,D].
 No ImageNet classifier or histogram fallback is used for identity association.
 """
 import logging
+import math
 import os
 import time
 import uuid
@@ -105,13 +106,15 @@ class ReIDEngine:
             self._policies = policies
 
     def _extract_embedding(self, crop):
-        if not self._loaded or self._session is None:
+        if not self._loaded or self._session is None or crop is None or getattr(crop, 'size', 0) == 0:
             return None
         rgb = cv2.cvtColor(cv2.resize(crop, (128, 256)), cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
         rgb = (rgb - np.array([.485, .456, .406], np.float32)) / np.array([.229, .224, .225], np.float32)
         tensor = np.ascontiguousarray(rgb.transpose(2, 0, 1)[None])
         try:
             output = self._session.run(None, {self._input: tensor})[0]
+            if output is None or len(output) == 0:
+                return None
             return normalize(output[0])
         except Exception:
             self.last_error = 'REID_INFERENCE_FAILED'
@@ -126,7 +129,7 @@ class ReIDEngine:
     def process(self, detections, frame, camera_id):
         """Associate selected cameras within one group and plausible travel time."""
         enabled, group = self._policies.get(camera_id, (False, ''))
-        if not enabled or not group or not self._loaded:
+        if not enabled or not group or not self._loaded or frame is None or getattr(frame, 'size', 0) == 0:
             return []
         self._frame_counter[camera_id] = self._frame_counter.get(camera_id, 0) + 1
         if self._frame_counter[camera_id] % self.config.frame_skip:
@@ -142,13 +145,14 @@ class ReIDEngine:
                 continue
             tid = str(det['track_id'])
             box = det.get('smooth_box') or det.get('box')
-            if box is None or len(box) != 4:
+            if box is None or len(box) != 4 or not all(isinstance(v, (int, float, np.number)) and math.isfinite(float(v)) for v in box):
                 continue
             x1, y1, x2, y2 = map(int, box)
             x1, y1, x2, y2 = max(0, x1), max(0, y1), min(w, x2), min(h, y2)
             if min(x2 - x1, y2 - y1) < self.config.min_crop_size:
                 continue
-            embedding = self._extract_embedding(frame[y1:y2, x1:x2])
+            raw_embedding = self._extract_embedding(frame[y1:y2, x1:x2])
+            embedding = normalize(raw_embedding)
             if embedding is None:
                 continue
             key = (tid, camera_id)
@@ -158,9 +162,17 @@ class ReIDEngine:
                 existing.timestamp, existing.embedding = now, embedding
                 continue
             self._track_map.pop(key, None)
-            scores = [(float(np.dot(embedding, e.embedding)), e) for e in self._gallery
-                      if e.group == group and e.camera_id != camera_id
-                      and now - e.timestamp >= self.config.min_travel_sec and e.embedding.shape == embedding.shape]
+            scores = []
+            for e in self._gallery:
+                if (
+                    e.group == group
+                    and e.camera_id != camera_id
+                    and now - e.timestamp >= self.config.min_travel_sec
+                    and e.embedding.shape == embedding.shape
+                ):
+                    sim = float(np.dot(embedding, e.embedding))
+                    if math.isfinite(sim):
+                        scores.append((sim, e))
             scores.sort(key=lambda pair: pair[0], reverse=True)
             best = scores[0] if scores else None
             runner_up = scores[1][0] if len(scores) > 1 else -1

@@ -1,7 +1,7 @@
 """Offline bounded-grid small-fire diagnosis; never connects to the backend."""
 import argparse
-import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -9,13 +9,14 @@ import time
 import cv2
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from src.weapon_specialist import load_restricted_model
+from src.weapon_specialist import load_restricted_model, load_safe_yolo_checkpoint, verify_checkpoint_sha256
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('checkpoint')
     parser.add_argument('image')
+    parser.add_argument('--sha256', default=os.getenv('FIRE_CHECKPOINT_SHA256'))
     parser.add_argument('--crop', nargs=4, type=int)
     parser.add_argument('--fractions', nargs='+', type=float, default=[.33, .5, .75])
     parser.add_argument('--world', action='store_true')
@@ -27,10 +28,9 @@ def main():
     if args.crop:
         x1, y1, x2, y2 = args.crop
         image = image[y1:y2, x1:x2]
-    sha = hashlib.sha256(Path(args.checkpoint).read_bytes()).hexdigest()
+    sha = verify_checkpoint_sha256(args.checkpoint, args.sha256)
     if args.world:
-        from ultralytics import YOLO
-        model = YOLO(args.checkpoint)
+        model = load_safe_yolo_checkpoint(args.checkpoint, expected_sha256=sha, require_sha256=True)
         model.set_classes(['a small flame from a lighter', 'a candle flame', 'fire', 'smoke',
                            'red clothing', 'orange object', 'LED light', 'reflection',
                            'lighter without a flame', 'human skin', 'lamp', 'wooden furniture'])

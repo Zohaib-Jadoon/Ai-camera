@@ -83,7 +83,7 @@ class FallDetector:
         Returns: [{ track_id, object_type: 'FALL_DETECTED', confidence }]
         """
         events: list[dict] = []
-        now = time.time()
+        now = time.monotonic()
 
         for det in detections:
             if det.get("object_type") != "person":
@@ -148,7 +148,7 @@ class FallDetector:
                 continue
 
             # Cooldown
-            if (now - self._last_alert.get(tid, 0)) < self.config.cooldown_sec:
+            if (now - self._last_alert.get(tid, float("-inf"))) < self.config.cooldown_sec:
                 continue
 
             self._last_alert[tid] = now
@@ -201,17 +201,26 @@ class FightDetector:
         Returns: [{ track_ids, object_type: 'FIGHT_DETECTED', confidence }]
         """
         events: list[dict] = []
-        now = time.time()
+        now = time.monotonic()
 
         persons = [d for d in detections if d.get("object_type") == "person" and d.get("keypoints")]
 
+        # Snapshot per-person wrist velocity ONCE before the pairwise loop so multi-person
+        # scenes don't mutate _prev_wrists mid-frame across pairs sharing a person.
+        rapid_by_tid: dict[str, bool] = {}
+        for person in persons:
+            tid = str(person.get("track_id", ""))
+            if tid and tid not in rapid_by_tid:
+                rapid_by_tid[tid] = self._check_rapid_wrist(tid, person["keypoints"])
+
+        active_pairs: set[str] = set()
         for i in range(len(persons)):
             for j in range(i + 1, len(persons)):
                 p1 = persons[i]
                 p2 = persons[j]
                 tid1 = str(p1.get("track_id", ""))
                 tid2 = str(p2.get("track_id", ""))
-                if not tid1 or not tid2:
+                if not tid1 or not tid2 or tid1 == tid2:
                     continue
 
                 # Check proximity using hip midpoints
@@ -229,11 +238,12 @@ class FightDetector:
                 if dist > self.config.proximity_px:
                     continue
 
-                # Check rapid hand motion for either person
-                rapid1 = self._check_rapid_wrist(tid1, kps1)
-                rapid2 = self._check_rapid_wrist(tid2, kps2)
-
                 pair_key = f"{min(tid1, tid2)}:{max(tid1, tid2)}"
+                active_pairs.add(pair_key)
+
+                rapid1 = rapid_by_tid.get(tid1, False)
+                rapid2 = rapid_by_tid.get(tid2, False)
+
                 if rapid1 or rapid2:
                     self._fight_count[pair_key] = self._fight_count.get(pair_key, 0) + 1
                 else:
@@ -243,7 +253,7 @@ class FightDetector:
                 if self._fight_count[pair_key] < self.config.consecutive_frames:
                     continue
 
-                if (now - self._last_alert.get(pair_key, 0)) < self.config.cooldown_sec:
+                if (now - self._last_alert.get(pair_key, float("-inf"))) < self.config.cooldown_sec:
                     continue
 
                 self._last_alert[pair_key] = now
@@ -254,6 +264,10 @@ class FightDetector:
                     "proximity_px": round(dist, 1),
                 })
                 logger.warning("FIGHT DETECTED between tracks %s and %s", tid1, tid2)
+
+        for pair_key in list(self._fight_count):
+            if pair_key not in active_pairs:
+                self._fight_count[pair_key] = 0
 
         return events
 
@@ -278,6 +292,14 @@ class FightDetector:
     def cleanup(self, active_ids: set[str]) -> None:
         for k in [k for k in self._prev_wrists if k not in active_ids]:
             del self._prev_wrists[k]
+        for pair_key in list(self._fight_count):
+            t1, _, t2 = pair_key.partition(":")
+            if t1 not in active_ids or t2 not in active_ids:
+                del self._fight_count[pair_key]
+        for pair_key in list(self._last_alert):
+            t1, _, t2 = pair_key.partition(":")
+            if t1 not in active_ids or t2 not in active_ids:
+                del self._last_alert[pair_key]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -337,7 +359,7 @@ class PPEDetector:
         import numpy as np
 
         events: list[dict] = []
-        now = time.time()
+        now = time.monotonic()
 
         for det in detections:
             if det.get("object_type") != "person":
@@ -412,7 +434,7 @@ class PPEDetector:
             if self._no_ppe_count[tid] < self.config.consecutive_frames:
                 continue
 
-            if (now - self._last_alert.get(tid, 0)) < self.config.cooldown_sec:
+            if (now - self._last_alert.get(tid, float("-inf"))) < self.config.cooldown_sec:
                 continue
 
             self._last_alert[tid] = now

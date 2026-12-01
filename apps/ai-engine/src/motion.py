@@ -145,6 +145,25 @@ class MotionDetector:
     def is_calibrating(self) -> bool:
         return self.calibrating
 
+    def detect_from_bgr(self, bgr_frame: np.ndarray) -> list[tuple[int, int, int, int]]:
+        """Convert BGR to grayscale and detect motion off the asyncio event loop."""
+        gray = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2GRAY)
+        fh_m, fw_m = gray.shape[:2]
+        if getattr(self, "_auto_shape", None) != (fh_m, fw_m):
+            self.__init__(
+                frame_shape=(fh_m, fw_m),
+                motion_height=int(round(self.frame_shape[0] / self.resize_factor)) if self.resize_factor else 100,
+                threshold=self.threshold,
+                contour_area=self.contour_area,
+                blur_radius=self.blur_radius,
+                frame_alpha=self.frame_alpha,
+                delta_alpha=self.delta_alpha,
+                improve_contrast=self.improve_contrast,
+                lightning_threshold=self.lightning_threshold,
+            )
+            self._auto_shape = (fh_m, fw_m)
+        return self.detect(gray)
+
     def detect(self, frame: np.ndarray) -> list[tuple[int, int, int, int]]:
         """
         Detect motion in a grayscale frame.

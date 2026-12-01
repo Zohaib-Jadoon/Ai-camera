@@ -4,9 +4,20 @@ import math
 import os
 
 WEAPON_LABELS = frozenset({'weapon', 'gun', 'handgun', 'pistol', 'rifle', 'firearm', 'knife', 'sword', 'dagger', 'machete'})
-LOOKALIKE_LABELS = frozenset({'cell phone', 'smart phone', 'remote control', 'power drill', 'hair dryer', 'stapler',
-                            'flashlight', 'wallet', 'keys', 'pen', 'eyeglasses', 'bottle', 'cup', 'scissors',
-                            'baseball bat', 'bat', 'axe', 'toy gun', 'game controller'})
+LOOKALIKE_LABELS = frozenset({
+    'cell phone', 'smart phone', 'remote', 'remote control', 'power drill',
+    'hair drier', 'hair dryer', 'stapler', 'flashlight', 'wallet', 'keys',
+    'pen', 'eyeglasses', 'bottle', 'cup', 'scissors', 'baseball bat', 'bat',
+    'axe', 'toy gun', 'game controller', 'toothbrush', 'fork', 'spoon',
+    'umbrella', 'suitcase',
+})
+
+
+def _is_lookalike(det) -> bool:
+    """Return True if detection object_type or raw_label is an everyday lookalike."""
+    obj = str(det.get('object_type', '')).lower()
+    raw = str(det.get('raw_label', '')).lower()
+    return obj in LOOKALIKE_LABELS or raw in LOOKALIKE_LABELS
 
 
 def iou(a, b):
@@ -42,7 +53,7 @@ def crop_evidence(candidate, detections, threshold=.6, margin=.12):
             continue
         if det.get('object_type') == 'weapon' and family(det) == family(candidate):
             positive = max(positive, score)
-        elif det.get('object_type') in LOOKALIKE_LABELS:
+        elif _is_lookalike(det):
             negative = max(negative, score)
     return {'accepted': positive >= threshold and positive - negative >= margin,
             'roi_score': positive, 'negative_score': negative, 'margin': positive - negative}
@@ -68,7 +79,16 @@ class WeaponGate:
 
     def filter(self, frame, detections, now, crosscheck):
         """Crosscheck at most four regions per processed frame; fail closed on any verifier error."""
-        regular = [d for d in detections if d.get('object_type') != 'weapon']
+        non_weapons = [d for d in detections if d.get('object_type') != 'weapon']
+        # Low-score lookalikes serve as internal weapon-veto evidence only and never leak downstream.
+        regular = [
+            d for d in non_weapons
+            if not _is_lookalike(d)
+            or (isinstance(d.get('confidence'), (int, float)) and math.isfinite(d['confidence']) and float(d['confidence']) >= 0.55)
+        ]
+        if not math.isfinite(now):
+            self.tracks = []
+            return regular
         candidates = sorted((d for d in detections if d.get('object_type') == 'weapon'), key=lambda d: d.get('confidence', 0), reverse=True)
         previous = self.tracks
         next_tracks = []
@@ -84,7 +104,7 @@ class WeaponGate:
                 self.stats['rejected'] += 1
                 continue
             # A similarly placed everyday-object detection vetoes an ambiguous candidate.
-            if any(d.get('object_type') in LOOKALIKE_LABELS and iou(box, d.get('box', [])) >= .4 and d.get('confidence', 0) >= score - .12 for d in regular):
+            if any(_is_lookalike(d) and iou(box, d.get('box', [])) >= .4 and d.get('confidence', 0) >= score - .12 for d in non_weapons):
                 self.stats['rejected'] += 1
                 continue
             try:

@@ -60,10 +60,11 @@ class ModelSafetyTests(unittest.TestCase):
                 detector._configure_device(model)
 
     def test_missing_models_never_fabricate_events(self):
-        detector = detector_module.Detector()
         # Explicitly model unavailability; another test may already have imported
         # the real package before our sys.modules import guard runs.
-        with patch.object(face_module, 'INSIGHTFACE_AVAILABLE', False):
+        with patch.object(detector_module, 'YOLO_AVAILABLE', False), \
+             patch.object(face_module, 'INSIGHTFACE_AVAILABLE', False):
+            detector = detector_module.Detector()
             faces = face_module.FaceEngine()
         frame = np.ones((10, 10, 3))
         for _ in range(100):

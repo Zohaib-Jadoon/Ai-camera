@@ -10,9 +10,13 @@ def decode_enrollment_image(value):
     if not isinstance(value, str) or not value or len(value) > 4_000_000:
         raise ValueError('Face photo is missing or too large')
     if value.startswith('data:'):
+        if ',' not in value:
+            raise ValueError('Use a JPEG, PNG or WebP photo')
         header, value = value.split(',', 1)
         if header not in ('data:image/jpeg;base64', 'data:image/png;base64', 'data:image/webp;base64'):
             raise ValueError('Use a JPEG, PNG or WebP photo')
+    if not value:
+        raise ValueError('Face photo is missing or too large')
     try:
         data = base64.b64decode(value, validate=True)
         with Image.open(BytesIO(data)) as photo:

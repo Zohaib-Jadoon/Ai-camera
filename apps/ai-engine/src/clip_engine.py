@@ -10,9 +10,12 @@ Uses OpenAI's CLIP model via the `clip` package or `open_clip` as fallback.
 The engine runs a background indexing task that samples frames at a
 configurable interval and builds a searchable embedding store.
 """
+import inspect
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Optional, Any, Callable
 
 import numpy as np
@@ -63,7 +66,7 @@ class CLIPConfig:
 class FrameIndex:
     """A single indexed frame entry."""
     camera_id: str
-    timestamp: float
+    timestamp: str
     embedding: np.ndarray
     # Optional metadata
     detections: list[str] = field(default_factory=list)
@@ -74,13 +77,14 @@ class CLIPSearchEngine:
 
     def __init__(self, config: Optional[CLIPConfig] = None):
         self.config = config or CLIPConfig()
+        self._lock = threading.RLock()
         self._model: Any = None
         self._preprocess: Any = None
         self._tokenize: Any = None
         self._device = "cpu"
         self._loaded = False
         self._index: list[FrameIndex] = []
-        self._last_index_time: dict[str, float] = {}  # camera_id → last index time
+        self._last_index_time: dict[str, float] = {}  # camera_id → last monotonic index time
 
         if CLIP_AVAILABLE and TORCH_AVAILABLE:
             try:
@@ -126,104 +130,138 @@ class CLIPSearchEngine:
         Index a frame for later search. Call periodically from the processing loop.
         Returns True if the frame was indexed.
         """
-        if not self._loaded or self._preprocess is None or self._model is None:
+        if frame is None or getattr(frame, "size", 0) == 0:
             return False
 
-        now = time.time()
-        last = self._last_index_time.get(camera_id, 0)
-        if (now - last) < self.config.index_interval_sec:
-            return False
+        with self._lock:
+            if not self._loaded or self._preprocess is None or self._model is None:
+                return False
 
-        self._last_index_time[camera_id] = now
+            mono_now = time.monotonic()
+            last = self._last_index_time.get(camera_id, float("-inf"))
+            if (mono_now - last) < self.config.index_interval_sec:
+                return False
+            self._last_index_time[camera_id] = mono_now
 
+            try:
+                import torch
+                from PIL import Image
+                import cv2
+
+                # Convert BGR to RGB PIL Image
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                pil_img = Image.fromarray(rgb)
+
+                # Preprocess and encode
+                img_input = self._preprocess(pil_img).unsqueeze(0).to(self._device)
+                with torch.no_grad():
+                    embedding = self._model.encode_image(img_input)
+                    embedding = embedding.cpu().numpy().flatten()
+                    # L2 normalize
+                    norm = float(np.linalg.norm(embedding))
+                    if norm > 0:
+                        embedding = embedding / norm
+
+                det_labels = []
+                if detections:
+                    det_labels = list(set(d.get("object_type", "") for d in detections if d.get("object_type")))
+
+                self._index.append(FrameIndex(
+                    camera_id=camera_id,
+                    timestamp=datetime.now(timezone.utc).isoformat(),
+                    embedding=embedding,
+                    detections=det_labels,
+                ))
+
+                # Evict oldest if over limit
+                if len(self._index) > self.config.max_index_size:
+                    self._index = self._index[-self.config.max_index_size:]
+
+                return True
+            except Exception as e:
+                logger.debug(f"CLIP index_frame error: {e}")
+                return False
+
+    def _tokenize_query(self, query: str):
+        """Tokenize query passing truncate=True safely when tokenizer accepts it."""
+        assert self._tokenize is not None
         try:
-            import torch
-            from PIL import Image
-            import cv2
+            sig = inspect.signature(self._tokenize)
+            params = sig.parameters
+            accepts_truncate = "truncate" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_truncate = False
 
-            # Convert BGR to RGB PIL Image
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            pil_img = Image.fromarray(rgb)
-
-            # Preprocess and encode
-            img_input = self._preprocess(pil_img).unsqueeze(0).to(self._device)
-            with torch.no_grad():
-                embedding = self._model.encode_image(img_input)
-                embedding = embedding.cpu().numpy().flatten()
-                # L2 normalize
-                norm = np.linalg.norm(embedding)
-                if norm > 0:
-                    embedding = embedding / norm
-
-            det_labels = []
-            if detections:
-                det_labels = list(set(d.get("object_type", "") for d in detections))
-
-            self._index.append(FrameIndex(
-                camera_id=camera_id,
-                timestamp=now,
-                embedding=embedding,
-                detections=det_labels,
-            ))
-
-            # Evict oldest if over limit
-            if len(self._index) > self.config.max_index_size:
-                self._index = self._index[-self.config.max_index_size:]
-
-            return True
-        except Exception as e:
-            logger.debug(f"CLIP index_frame error: {e}")
-            return False
+        if accepts_truncate:
+            try:
+                return self._tokenize([query], truncate=True)
+            except TypeError:
+                return self._tokenize([query])
+        return self._tokenize([query])
 
     def search(self, query: str) -> list[dict]:
         """
         Search indexed frames using a natural language query.
-        Returns: [{ camera_id, timestamp, similarity, detections }]
+        Returns: [{ camera_id, timestamp, similarity, score, detections }]
         """
-        if not self._loaded or not self._index or self._tokenize is None or self._model is None:
+        if not isinstance(query, str) or not query.strip():
             return []
 
-        try:
-            import torch
+        with self._lock:
+            if not self._loaded or not self._index or self._tokenize is None or self._model is None:
+                return []
 
-            # Encode text query
-            text_tokens = self._tokenize([query]).to(self._device)
-            with torch.no_grad():
-                text_embedding = self._model.encode_text(text_tokens)
-                text_embedding = text_embedding.cpu().numpy().flatten()
-                norm = np.linalg.norm(text_embedding)
-                if norm > 0:
-                    text_embedding = text_embedding / norm
+            try:
+                import torch
 
-            # Compute similarities
-            results = []
-            for entry in self._index:
-                sim = float(np.dot(text_embedding, entry.embedding))
-                if sim >= self.config.min_similarity:
-                    results.append({
-                        "camera_id": entry.camera_id,
-                        "timestamp": entry.timestamp,
-                        "similarity": round(sim, 4),
-                        "detections": entry.detections,
-                    })
+                # Encode text query
+                text_tokens = self._tokenize_query(query).to(self._device)
+                with torch.no_grad():
+                    text_embedding = self._model.encode_text(text_tokens)
+                    text_embedding = text_embedding.cpu().numpy().flatten()
+                    norm = float(np.linalg.norm(text_embedding))
+                    if norm > 0:
+                        text_embedding = text_embedding / norm
 
-            # Sort by similarity descending
-            results.sort(key=lambda x: x["similarity"], reverse=True)
-            return results[:self.config.top_k]
+                entries = list(self._index)
+            except Exception as e:
+                logger.error(f"CLIP search error: {e}")
+                return []
 
-        except Exception as e:
-            logger.error(f"CLIP search error: {e}")
-            return []
+        results = []
+        for entry in entries:
+            sim = float(np.dot(text_embedding, entry.embedding))
+            if np.isfinite(sim) and sim >= self.config.min_similarity:
+                score = round(sim, 4)
+                ts = (
+                    entry.timestamp
+                    if isinstance(entry.timestamp, str)
+                    else datetime.fromtimestamp(float(entry.timestamp), tz=timezone.utc).isoformat()
+                )
+                results.append({
+                    "camera_id": entry.camera_id,
+                    "timestamp": ts,
+                    "similarity": score,
+                    "score": score,
+                    "detections": list(entry.detections),
+                })
+
+        # Sort by similarity descending
+        results.sort(key=lambda x: x["similarity"], reverse=True)
+        return results[:self.config.top_k]
 
     def get_index_stats(self) -> dict:
         """Return statistics about the current index."""
-        if not self._index:
-            return {"total_frames": 0, "cameras": [], "oldest": None, "newest": None}
+        with self._lock:
+            if not self._index:
+                return {"total_frames": 0, "cameras": [], "oldest": None, "newest": None}
 
-        cameras = list(set(e.camera_id for e in self._index))
-        return {
-            "total_frames": len(self._index),
-            "cameras": cameras,
-            "oldest": self._index[0].timestamp,
-            "newest": self._index[-1].timestamp,
-        }
+            cameras = list(set(e.camera_id for e in self._index))
+            return {
+                "total_frames": len(self._index),
+                "cameras": cameras,
+                "oldest": self._index[0].timestamp,
+                "newest": self._index[-1].timestamp,
+            }

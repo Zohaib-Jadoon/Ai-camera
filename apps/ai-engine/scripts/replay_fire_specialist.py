@@ -45,7 +45,7 @@ def main():
                 frame = frame[y1:y2, x1:x2]
             h, w = frame.shape[:2]
             begin = time.perf_counter()
-            small = cv2.resize(frame, (640, round(h*640/w)))
+            small = cv2.resize(frame, (640, max(1, round(h * 640 / w))))
             general = base.detect(small)
             if base.last_error:
                 raise RuntimeError('General model failed')

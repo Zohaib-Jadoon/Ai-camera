@@ -9,6 +9,48 @@ import cv2
 import numpy as np
 
 logger = logging.getLogger(__name__)
+_CAPTURE_OPEN_LOCK = threading.Lock()
+_RTSP_FFMPEG_OPTIONS = "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|max_delay;0"
+
+
+def open_ffmpeg_capture(source: str | int | None, timeout_ms: int = 5000):
+    """Open a VideoCapture safely without mutating global FFMPEG options across threads or falling back to webcam 0."""
+    if source is None:
+        return None
+    if isinstance(source, str):
+        stripped = source.strip()
+        if not stripped:
+            return None
+        if stripped.isdigit():
+            # Never silently interpret a string camera URL error into host webcam 0.
+            return None
+        is_rtsp = stripped.lower().startswith(("rtsp://", "rtsps://"))
+        params = [
+            cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, timeout_ms,
+            cv2.CAP_PROP_READ_TIMEOUT_MSEC, timeout_ms,
+        ]
+        if is_rtsp:
+            with _CAPTURE_OPEN_LOCK:
+                previous = os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS")
+                os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = _RTSP_FFMPEG_OPTIONS
+                try:
+                    cap = cv2.VideoCapture(stripped, cv2.CAP_FFMPEG, params)
+                finally:
+                    if previous is None:
+                        os.environ.pop("OPENCV_FFMPEG_CAPTURE_OPTIONS", None)
+                    else:
+                        os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = previous
+        else:
+            cap = cv2.VideoCapture(stripped, cv2.CAP_FFMPEG, params)
+    elif isinstance(source, int) and not isinstance(source, bool):
+        cap = cv2.VideoCapture(source)
+    else:
+        return None
+
+    if cap is not None and not cap.isOpened():
+        cap.release()
+        return None
+    return cap
 
 
 class StreamHandler:
@@ -16,7 +58,7 @@ class StreamHandler:
 
     MAX_FRAME_AGE = 5.0
 
-    def __init__(self, source: str | int = 0):
+    def __init__(self, source: str | int | None = None):
         self.source = source
         self.frame_count = 0
         self._cap = None
@@ -39,20 +81,12 @@ class StreamHandler:
         logger.info("Video capture started")
 
     def _open(self) -> bool:
-        source = int(self.source) if str(self.source).isdigit() else self.source
-        if isinstance(source, str):
-            # Enforce low-latency TCP RTSP capture with zero demuxer buffering
-            os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|max_delay;0"
-            self._cap = cv2.VideoCapture(
-                source, cv2.CAP_FFMPEG,
-                [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000,
-                 cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000],
-            )
-        else:
-            self._cap = cv2.VideoCapture(source)
-        if self._cap.isOpened():
+        self._release()
+        self._cap = open_ffmpeg_capture(self.source, timeout_ms=5000)
+        if self._cap is not None and self._cap.isOpened():
             self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             return True
+        self._release()
         return False
 
     def _clear_frame(self) -> None:

@@ -93,7 +93,7 @@ class LPREngine:
         import numpy as np
 
         events: list[dict] = []
-        now = time.time()
+        now = time.monotonic()
         fh, fw = frame.shape[:2]
 
         for det in detections:
@@ -104,7 +104,7 @@ class LPREngine:
                 continue
 
             # Cooldown per track
-            if (now - self._last_alert.get(tid, 0)) < self.config.cooldown_sec:
+            if (now - self._last_alert.get(tid, float("-inf"))) < self.config.cooldown_sec:
                 # Return cached plate if available
                 cached = self._plate_cache.get(tid)
                 if cached:

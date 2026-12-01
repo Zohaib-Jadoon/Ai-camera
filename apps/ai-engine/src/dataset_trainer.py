@@ -18,11 +18,15 @@ import json
 import logging
 import os
 import shutil
+import stat
 import sys
 import time
 import zipfile
-from pathlib import Path
-from typing import Optional
+from pathlib import Path, PurePosixPath
+from typing import Callable, Optional
+
+from .model_registry import validate_sop_name
+from .weapon_specialist import collect_safe_globals, compute_file_sha256, verify_checkpoint_sha256
 
 logger = logging.getLogger("DatasetTrainer")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -31,6 +35,10 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 TRAINING_DATA_ROOT = BASE_DIR / "training_data"
 MODELS_DIR = BASE_DIR / "models"
 DEFAULT_BASE_MODEL = os.getenv("BASE_MODEL", "yolov8n.pt")
+
+MAX_ZIP_ENTRIES = int(os.getenv("MAX_DATASET_ZIP_ENTRIES", "20000"))
+MAX_ZIP_UNCOMPRESSED_BYTES = int(os.getenv("MAX_DATASET_ZIP_BYTES", str(2 * 1024 * 1024 * 1024)))
+MAX_ZIP_ENTRY_BYTES = int(os.getenv("MAX_DATASET_ENTRY_BYTES", str(100 * 1024 * 1024)))
 
 
 class DatasetTrainer:
@@ -46,16 +54,23 @@ class DatasetTrainer:
         alert_message: Optional[str] = None,
         alert_severity: Optional[str] = "HIGH",
         target_class: Optional[str] = None,
+        base_model_sha256: Optional[str] = None,
+        progress_callback: Optional[Callable[[dict], None]] = None,
     ):
-        self.sop_name = sop_name.strip().lower().replace(" ", "_")
+        self.sop_name = validate_sop_name(sop_name)
         self.base_model = base_model
+        self.base_model_sha256 = base_model_sha256
+        self.progress_callback = progress_callback
         self.title = title
         self.description = description
         self.alert_title = alert_title
         self.alert_message = alert_message
         self.alert_severity = alert_severity
         self.target_class = target_class
-        self.sop_dir = TRAINING_DATA_ROOT / self.sop_name
+        root_resolved = TRAINING_DATA_ROOT.resolve()
+        self.sop_dir = (TRAINING_DATA_ROOT / self.sop_name).resolve()
+        if not self.sop_dir.is_relative_to(root_resolved):
+            raise ValueError("Invalid sop_name path")
         self.log_file = self.sop_dir / "training.log"
         self.progress_file = self.sop_dir / "progress.json"
         self.metadata_file = self.sop_dir / "metadata.json"
@@ -108,27 +123,98 @@ class DatasetTrainer:
         }
         try:
             temp_file = self.progress_file.with_suffix(".tmp")
-            temp_file.write_text(json.dumps(data, indent=2))
+            temp_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
             temp_file.replace(self.progress_file)
         except Exception as e:
             logger.warning(f"Failed to write progress: {e}")
+        if self.progress_callback is not None:
+            try:
+                self.progress_callback(dict(data))
+            except Exception as cb_err:
+                logger.warning(f"Progress callback failed: {cb_err}")
 
-    def extract_zip(self, zip_path: Path | str) -> Path:
-        """Extract a dataset zip file into the SOP training directory."""
+    def extract_zip(
+        self,
+        zip_path: Path | str,
+        *,
+        max_entries: int | None = None,
+        max_uncompressed_bytes: int | None = None,
+        max_entry_bytes: int | None = None,
+    ) -> Path:
+        """Extract a dataset zip file safely with ZipSlip containment and ZIP-bomb caps."""
         zip_path = Path(zip_path)
         if not zip_path.exists():
             raise FileNotFoundError(f"Dataset archive not found: {zip_path}")
+        if not zipfile.is_zipfile(zip_path):
+            raise ValueError(f"Invalid ZIP archive: {zip_path.name}")
+
+        entry_limit = MAX_ZIP_ENTRIES if max_entries is None else max_entries
+        total_limit = MAX_ZIP_UNCOMPRESSED_BYTES if max_uncompressed_bytes is None else max_uncompressed_bytes
+        single_limit = MAX_ZIP_ENTRY_BYTES if max_entry_bytes is None else max_entry_bytes
 
         raw_dir = self.sop_dir / "raw"
         if raw_dir.exists():
             shutil.rmtree(raw_dir)
         raw_dir.mkdir(parents=True, exist_ok=True)
+        raw_root = raw_dir.resolve()
 
         self.write_progress("EXTRACTING", message=f"Extracting {zip_path.name}...")
         logger.info(f"Extracting {zip_path} → {raw_dir}")
 
-        with zipfile.ZipFile(zip_path, 'r') as z:
-            z.extractall(raw_dir)
+        try:
+            with zipfile.ZipFile(zip_path, 'r') as z:
+                infos = z.infolist()
+                if len(infos) > entry_limit:
+                    raise ValueError(f"Dataset archive exceeds maximum entry count ({len(infos)} > {entry_limit})")
+
+                declared_total = 0
+                actual_total = 0
+                chunk_size = 65536
+
+                for info in infos:
+                    mode = info.external_attr >> 16
+                    if stat.S_ISLNK(mode):
+                        raise ValueError(f"Symbolic link entry not permitted in archive: {info.filename}")
+
+                    raw_name = info.filename.replace("\\", "/")
+                    if not raw_name or "\x00" in raw_name or raw_name.startswith("/") or ":" in raw_name.split("/")[0]:
+                        raise ValueError(f"Unsafe archive entry path: {info.filename}")
+
+                    posix_parts = [p for p in PurePosixPath(raw_name).parts if p not in ("", ".")]
+                    if not posix_parts or any(p == ".." for p in posix_parts):
+                        if info.is_dir() and raw_name.strip("/") in ("", "."):
+                            continue
+                        raise ValueError(f"Path traversal entry rejected: {info.filename}")
+
+                    target = raw_root.joinpath(*posix_parts).resolve()
+                    if not target.is_relative_to(raw_root) or target == raw_root:
+                        raise ValueError(f"Archive entry escapes destination: {info.filename}")
+
+                    if info.file_size < 0 or info.file_size > single_limit:
+                        raise ValueError(f"Archive entry exceeds per-file size limit: {info.filename}")
+                    declared_total += info.file_size
+                    if declared_total > total_limit:
+                        raise ValueError("Dataset archive exceeds uncompressed byte budget")
+
+                    if info.is_dir():
+                        target.mkdir(parents=True, exist_ok=True)
+                        continue
+
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    entry_written = 0
+                    with z.open(info, 'r') as src, open(target, 'wb') as dst:
+                        while True:
+                            chunk = src.read(chunk_size)
+                            if not chunk:
+                                break
+                            entry_written += len(chunk)
+                            actual_total += len(chunk)
+                            if entry_written > single_limit or actual_total > total_limit:
+                                raise ValueError("Dataset archive exceeded uncompressed byte budget during extraction")
+                            dst.write(chunk)
+        except Exception:
+            shutil.rmtree(raw_dir, ignore_errors=True)
+            raise
 
         return raw_dir
 
@@ -250,6 +336,14 @@ class DatasetTrainer:
         logger.info(f"Starting YOLO training: SOP={self.sop_name}, model={self.base_model}, device={device}, epochs={epochs}")
         self.write_progress("TRAINING", epoch=0, total_epochs=epochs, message="Initializing YOLO model...")
 
+        base_path = Path(self.base_model)
+        if self.base_model_sha256:
+            verify_checkpoint_sha256(base_path, self.base_model_sha256)
+        if base_path.is_file():
+            allowed = collect_safe_globals(base_path, torch)
+            with torch.serialization.safe_globals(allowed):
+                torch.load(base_path, map_location="cpu", weights_only=True)
+
         model = YOLO(self.base_model)
 
         class ProgressCallback:
@@ -319,10 +413,14 @@ class DatasetTrainer:
         return self.deploy(best_pt, map50=final_map50, epochs=epochs)
 
     def deploy(self, best_pt: Path, map50: float = 0.0, epochs: int = 0) -> Path:
-        """Deploy weights to MODELS_DIR and update ModelRegistry."""
+        """Deploy weights atomically to MODELS_DIR and update ModelRegistry with SHA-256."""
+        MODELS_DIR.mkdir(parents=True, exist_ok=True)
         dest_model = MODELS_DIR / f"{self.sop_name}.pt"
-        shutil.copy2(best_pt, dest_model)
-        logger.info(f"Model saved → {dest_model}")
+        tmp_model = MODELS_DIR / f".{self.sop_name}.pt.tmp"
+        shutil.copy2(best_pt, tmp_model)
+        os.replace(tmp_model, dest_model)
+        sha256 = compute_file_sha256(dest_model)
+        logger.info(f"Model saved → {dest_model} (sha256={sha256[:12]}...)")
 
         # Register in ModelRegistry
         try:
@@ -340,6 +438,7 @@ class DatasetTrainer:
                 alert_message=self.alert_message,
                 alert_severity=self.alert_severity,
                 target_class=self.target_class,
+                sha256=sha256,
             )
         except Exception as reg_err:
             logger.warning(f"Could not register model in registry: {reg_err}")
@@ -369,6 +468,8 @@ def run_training_job(
     batch_size: int = 16,
     base_model: str = "yolov8n.pt",
     device: Optional[str] = None,
+    base_model_sha256: Optional[str] = None,
+    progress_callback: Optional[Callable[[dict], None]] = None,
 ) -> Path:
     """Execute complete end-to-end training pipeline."""
     target = "weapon" if generalize_weapon else (target_class or "object")
@@ -381,6 +482,8 @@ def run_training_job(
         alert_message=alert_message,
         alert_severity=alert_severity,
         target_class=target,
+        base_model_sha256=base_model_sha256,
+        progress_callback=progress_callback,
     )
     try:
         raw_dir = trainer.extract_zip(zip_path)

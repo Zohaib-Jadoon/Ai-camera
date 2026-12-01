@@ -19,6 +19,7 @@ import os
 import time
 import threading
 import concurrent.futures
+import json
 from typing import Any, Callable, TypeVar, cast
 from pathlib import Path
 from datetime import datetime, timezone
@@ -26,14 +27,15 @@ from .detector import Detector
 from .weapon_verification import WeaponGate, family as weapon_family
 from .weapon_specialist import WeaponSpecialist, detect_candidates
 from .fire_specialist import FireSpecialist, add_fire_candidates
-from .fire_verification import FireGate, FIRE_LABELS
+from .fire_verification import FireGate, FIRE_LABELS, FIRE_NEGATIVES
 from .tracker import ObjectTracker
 from .intrusion import IntrusionDetector
 from .face_engine import FaceEngine
-from .stream_handler import StreamHandler
+from .stream_handler import StreamHandler, open_ffmpeg_capture
 from .privacy import apply_privacy_masks
 from .data_collector import DataCollector
-from .model_registry import ModelRegistry
+from .dataset_trainer import TRAINING_DATA_ROOT, run_training_job
+from .model_registry import ModelRegistry, validate_sop_name
 from .camera_manager import CameraManager
 from .inference_schedule import InferenceSchedule
 from .background_analysis import BackgroundAnalysis
@@ -41,10 +43,9 @@ from .client_cleanup import close_client
 from .motion import MotionDetector  # Frigate-inspired motion gating
 from .stationary_classifier import (  # Frigate Phase-3: stationary persistence
     StationaryMotionClassifier,
-    get_stationary_threshold,
 )
 # ── Advanced AI modules ─────────────────────────────────────────────────────
-from .traffic_analyzer import CongestionDetector, SpeedEstimator, WrongWayDetector
+from .traffic_analyzer import CongestionDetector, SpeedConfig, SpeedEstimator, WrongWayDetector
 from .safety_analyzer import FallDetector, FightDetector, PPEDetector
 from .lpr_engine import LPREngine
 from .reid_engine import ReIDEngine
@@ -63,7 +64,6 @@ BACKEND_WS_URL = os.getenv("BACKEND_WS_URL", "http://localhost:3001")
 CONFIDENCE_THRESHOLD = float(os.getenv("MODEL_CONFIDENCE_THRESHOLD", "0.55"))
 AI_ENGINE_KEY = os.getenv("AI_ENGINE_KEY", "")
 if os.getenv("AI_ENGINE_KEY_FILE"):
-    from pathlib import Path
     AI_ENGINE_KEY = Path(os.environ["AI_ENGINE_KEY_FILE"]).read_text().strip()
 if not AI_ENGINE_KEY:
     raise RuntimeError("AI_ENGINE_KEY must be configured")
@@ -73,12 +73,40 @@ model_registry = ModelRegistry()
 detector = Detector(model_name=os.getenv("YOLO_MODEL", "yolov8s-worldv2.pt"), confidence=CONFIDENCE_THRESHOLD, enable_tracking=False)
 detectors_by_path = {os.getenv("YOLO_MODEL", "yolov8s-worldv2.pt"): detector}
 detector_load_lock = asyncio.Lock()
-active_camera_detectors = {}
+active_camera_detectors: dict[str, Detector] = {}
+
+_BUILTIN_SOPS = frozenset({"weapon", "weapon_detection", "fire", "fire_smoke", "general_detection", "default"})
+
+
+def _normalize_sop_alias(sop_name: str | None) -> str:
+    if not sop_name:
+        return ""
+    clean = str(sop_name).strip().lower()
+    if clean == "weapon":
+        return "weapon_detection"
+    if clean == "fire":
+        return "fire_smoke"
+    if clean == "ppe":
+        return "hardhat_required"
+    return clean
+
+
+def _is_fire_sop(sop_name: str | None) -> bool:
+    return _normalize_sop_alias(sop_name) == "fire_smoke"
+
+
+def _is_custom_sop_name(sop_name: str | None, model_path: str) -> bool:
+    clean = _normalize_sop_alias(sop_name)
+    return bool(clean and clean not in ("weapon_detection", "general_detection", "default") and "world" not in str(model_path).lower())
 
 
 async def get_camera_detector(sop_name, camera_id=None):
     """Allocate an independent detector per camera to prevent mutex serialization across streams."""
+    if sop_name is not None and sop_name != "":
+        validate_sop_name(sop_name)
     model_path = model_registry.resolve(sop_name)
+    expected_sha256 = model_registry.get_sha256(sop_name)
+    custom_sop = _is_custom_sop_name(sop_name, model_path)
     async with detector_load_lock:
         if camera_id and camera_id in active_camera_detectors:
             selected = active_camera_detectors[camera_id]
@@ -86,11 +114,16 @@ async def get_camera_detector(sop_name, camera_id=None):
                 return selected, model_path
 
         selected = await asyncio.to_thread(
-            Detector, model_name=model_path, confidence=CONFIDENCE_THRESHOLD,
+            Detector,
+            model_name=model_path,
+            confidence=CONFIDENCE_THRESHOLD,
             enable_tracking=False,
+            sha256=expected_sha256,
+            custom_sop=custom_sop,
         )
         if not selected.is_loaded():
             raise RuntimeError(f"Camera model unavailable: {model_path}")
+        selected.sop_name = sop_name
         if camera_id:
             active_camera_detectors[camera_id] = selected
     return selected, model_path
@@ -104,13 +137,38 @@ reid_engine = ReIDEngine()
 clip_search = CLIPSearchEngine()
 forecast_engine = ForecastEngine()
 enrichment_lock = threading.Lock()
-enrichment_tracks = {}
+enrichment_tracks: dict[str, set] = {}
 
 # Dedicated thread pool for YOLO model inference (isolated from JPEG encoding & disk I/O)
 inference_executor = concurrent.futures.ThreadPoolExecutor(max_workers=6, thread_name_prefix="yolo_infer")
 
 # Dedicated thread pool for preview video encoding
 stream_executor = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="stream_enc")
+
+# Dedicated single-worker pool for background DatasetTrainer jobs
+training_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="yolo_train")
+_active_training_tasks: dict[str, asyncio.Task] = {}
+_training_lock = asyncio.Lock()
+
+
+def _ensure_executors() -> None:
+    """Recreate shared executors if a previous shutdown closed them."""
+    global inference_executor, stream_executor, training_executor
+    if getattr(inference_executor, "_shutdown", False):
+        inference_executor = concurrent.futures.ThreadPoolExecutor(max_workers=6, thread_name_prefix="yolo_infer")
+    if getattr(stream_executor, "_shutdown", False):
+        stream_executor = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="stream_enc")
+    if getattr(training_executor, "_shutdown", False):
+        training_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="yolo_train")
+
+
+def _shutdown_executors() -> None:
+    """Shut down all background thread pools cleanly without blocking on stalled workers."""
+    for pool in (inference_executor, stream_executor, training_executor):
+        try:
+            pool.shutdown(wait=False, cancel_futures=True)
+        except Exception as exc:
+            logger.debug(f"Executor shutdown note: {exc}")
 
 
 def analyze_enrichment(frame, detections, camera_id, masks, timestamp, index_clip, policy=None):
@@ -122,7 +180,7 @@ def analyze_enrichment(frame, detections, camera_id, masks, timestamp, index_cli
         # Optimization: Only run heavy face recognition if a person was actually detected in the frame!
         has_person = any(d.get('object_type') == 'person' for d in detections) if detections else False
         policy = policy or {}
-        if policy.get('face_enabled', True):
+        if policy.get('face_enabled', True) is not False:
             # Keep source pixels; SCRFD handles its own per-camera inference size.
             # Do not gate faces on YOLO: partial body views can still contain a clear face.
             faces = face_engine.process(frame, camera_id, policy)
@@ -143,7 +201,7 @@ def cleanup_enrichment(camera_id):
     """Release per-camera enrichment caches after its native work has finished."""
     with enrichment_lock:
         enrichment_tracks.pop(camera_id, None)
-        lpr_engine.cleanup(set().union(*enrichment_tracks.values()))
+        lpr_engine.cleanup(set().union(*enrichment_tracks.values()) if enrichment_tracks else set())
         reid_engine.cleanup(set(), camera_id)
         face_engine.cleanup_camera(camera_id)
 
@@ -152,6 +210,7 @@ def configure_reid(cameras):
     """Synchronize shared matching state outside the asyncio event loop."""
     with enrichment_lock:
         reid_engine.configure(cameras)
+
 
 # Socket.IO client — AI Engine connects TO the backend gateway.
 # engineio_options: raise pingTimeout to 60s so brief GIL holds from OpenCV
@@ -166,6 +225,7 @@ sio = socketio.AsyncClient(
 
 F = TypeVar('F', bound=Callable[..., Any])
 
+
 def sio_on(event: str, namespace: str | None = None) -> Callable[[F], F]:
     """Type-safe decorator wrapper for sio.on."""
     dec = sio.on(event, namespace=namespace)
@@ -175,11 +235,13 @@ def sio_on(event: str, namespace: str | None = None) -> Callable[[F], F]:
         return dummy_decorator
     return cast(Callable[[F], F], dec)
 
+
 camera_manager = CameraManager()
 active_streams: dict[str, StreamHandler] = {}
 active_camera_configs: dict[str, dict] = {}
-# Map camera_id -> IntrusionDetector so zone updates can be pushed to live tasks
+# Map camera_id -> IntrusionDetector / WrongWayDetector so zone updates can be pushed to live tasks
 active_intrusion_detectors: dict[str, "IntrusionDetector"] = {}
+active_wrongway_detectors: dict[str, "WrongWayDetector"] = {}
 
 # Tracks whether the first sync since (re)connect has happened.
 # On the first sync we wipe ALL active tasks to clear any stale IDs
@@ -196,6 +258,8 @@ async def connect():
     _first_sync_after_connect = True   # next sync_cameras is a clean slate
     await sio.emit('request_cameras')
     await sio.emit('request_embeddings')
+    await asyncio.to_thread(model_registry.reload)
+    await sio.emit('sync_registry', {'models': model_registry.list_models()})
     if _heartbeat_task is None or _heartbeat_task.done():
         _heartbeat_task = asyncio.create_task(health_heartbeat())
 
@@ -228,8 +292,8 @@ async def _sync_cameras(cameras):
             if old_id in active_streams:
                 await asyncio.to_thread(active_streams[old_id].stop)
                 del active_streams[old_id]
-            if old_id in active_intrusion_detectors:
-                del active_intrusion_detectors[old_id]
+            active_intrusion_detectors.pop(old_id, None)
+            active_wrongway_detectors.pop(old_id, None)
             active_camera_detectors.pop(old_id, None)
         _first_sync_after_connect = False
         active_camera_configs.clear()
@@ -243,18 +307,24 @@ async def _sync_cameras(cameras):
                     await asyncio.to_thread(active_streams[old_id].stop)
                     del active_streams[old_id]
                 active_intrusion_detectors.pop(old_id, None)
+                active_wrongway_detectors.pop(old_id, None)
                 active_camera_configs.pop(old_id, None)
                 active_camera_detectors.pop(old_id, None)
 
-    # Start tasks for new cameras; restart tasks when rtsp_url changed
+    # Start tasks for new cameras; restart tasks when configuration changed
     for camera in cameras:
         cid = camera["id"]
         existing = camera_manager.get(cid)
         new_rtsp = camera.get("rtsp_url", "")
 
         old_config = dict(active_camera_configs.get(cid, {}))
-        if existing and any(old_config.get(key) != camera.get(key) for key in ("rtsp_url", "detect_url", "record_url", "sop_name", "face_enabled", "face_det_size", "face_min_pixels", "face_match_threshold", "attendance_role", "reid_enabled", "reid_group", "count_enabled")):
-            # URL changed — cancel old task and stream, then respawn
+        if existing and any(old_config.get(key) != camera.get(key) for key in (
+            "rtsp_url", "detect_url", "record_url", "sop_name", "face_enabled",
+            "face_det_size", "face_min_pixels", "face_match_threshold",
+            "attendance_role", "reid_enabled", "reid_group", "count_enabled",
+            "pixels_per_meter", "speed_limit_kmh",
+        )):
+            # Stream or AI policy changed — cancel old task and stream, then respawn
             logger.info(
                 f"Camera {cid} stream configuration changed — restarting task"
             )
@@ -263,6 +333,7 @@ async def _sync_cameras(cameras):
                 await asyncio.to_thread(active_streams[cid].stop)
                 del active_streams[cid]
             active_intrusion_detectors.pop(cid, None)
+            active_wrongway_detectors.pop(cid, None)
             active_camera_detectors.pop(cid, None)
             existing = None  # fall through to spawn below
 
@@ -276,7 +347,6 @@ async def _sync_cameras(cameras):
     await asyncio.to_thread(configure_reid, cameras)
 
 
-
 @sio_on('sync_embeddings')
 async def on_sync_embeddings(embeddings):
     await asyncio.to_thread(face_engine.load_embeddings, embeddings)
@@ -284,36 +354,297 @@ async def on_sync_embeddings(embeddings):
 
 @sio_on('request_model_swap')
 async def on_model_swap(data):
-    """Hot-swap the active YOLO model for a given SOP.
+    """Hot-swap the active YOLO model for matching running cameras.
 
-    Payload: { "sop_name": "hardhat_required" }
-    The engine will load the registered .pt file without restarting.
+    Payload: { "sop_name": "hardhat_required", "camera_id"?: str, "camera_ids"?: list[str] }
+    Reloads registry.json from disk, verifies model weights/SHA-256, updates matching
+    entries in active_camera_detectors, and emits model_swap_ack.
     """
-    sop_name = data.get("sop_name") if isinstance(data, dict) else None
+    raw_sop = data.get("sop_name") if isinstance(data, dict) else None
+    target_cam_id = data.get("camera_id") if isinstance(data, dict) else None
+    target_cam_ids = data.get("camera_ids") if isinstance(data, dict) else None
     try:
-        selected, model_path = await get_camera_detector(sop_name)
-        await asyncio.to_thread(selected.load_model, model_path)
-        logger.info(f"Model hot-swapped to '{sop_name}' ({model_path})")
+        clean_sop = validate_sop_name(raw_sop)
+        await asyncio.to_thread(model_registry.reload)
+        snapshot = model_registry.snapshot()
+        normalized_target = _normalize_sop_alias(clean_sop)
+        if clean_sop not in _BUILTIN_SOPS and normalized_target not in _BUILTIN_SOPS and clean_sop not in snapshot and normalized_target not in snapshot:
+            raise FileNotFoundError(f"Model not registered for SOP '{clean_sop}'")
+
+        model_path = model_registry.resolve(clean_sop)
+        expected_sha256 = model_registry.get_sha256(clean_sop)
+        custom_sop = _is_custom_sop_name(clean_sop, model_path)
+
+        async with detector_load_lock:
+            candidates = list(active_camera_detectors.items())
+
+        matching_ids: list[str] = []
+        for cid, det in candidates:
+            if target_cam_id and cid != target_cam_id:
+                continue
+            if target_cam_ids and cid not in target_cam_ids:
+                continue
+            if not target_cam_id and not target_cam_ids:
+                cfg = active_camera_configs.get(cid)
+                cam_sop = cfg.get("sop_name") if cfg is not None else getattr(det, "sop_name", None)
+                if _normalize_sop_alias(cam_sop) != normalized_target:
+                    continue
+            matching_ids.append(cid)
+
+        cameras_updated = 0
+        for cid in matching_ids:
+            async with detector_load_lock:
+                det = active_camera_detectors.get(cid)
+            if det is None:
+                continue
+            if isinstance(det, Detector):
+                await asyncio.to_thread(
+                    det.load_model,
+                    model_path,
+                    sha256=expected_sha256,
+                    custom_sop=custom_sop,
+                )
+            else:
+                await asyncio.to_thread(det.load_model, model_path)
+            det.sop_name = clean_sop
+            cameras_updated += 1
+
+        logger.info(
+            f"Model hot-swapped to '{clean_sop}' ({model_path}), cameras_updated={cameras_updated}"
+        )
         if sio.connected:
-            await sio.emit("model_swap_ack", {"sop_name": sop_name, "model_path": model_path, "status": "ok"})
+            await sio.emit("model_swap_ack", {
+                "sop_name": clean_sop,
+                "success": True,
+                "cameras_updated": cameras_updated,
+                "model_path": model_path,
+            })
     except Exception as e:
         logger.error(f"Model swap failed: {e}")
         if sio.connected:
-            await sio.emit("model_swap_ack", {"sop_name": sop_name, "status": "error", "error": str(e)})
+            await sio.emit("model_swap_ack", {
+                "sop_name": raw_sop,
+                "success": False,
+                "cameras_updated": 0,
+                "error": str(e),
+            })
 
 
 @sio_on('request_registry')
 async def on_request_registry(_data=None):
     """Return the full model registry snapshot to the backend."""
+    await asyncio.to_thread(model_registry.reload)
     if sio.connected:
-        await sio.emit("sync_registry", model_registry.snapshot())
+        await sio.emit("sync_registry", {"models": model_registry.list_models()})
 
 
 @sio_on('request_models')
 async def on_request_models(_data=None):
     """Return list of all registered models."""
+    await asyncio.to_thread(model_registry.reload)
     if sio.connected:
         await sio.emit("sync_models", model_registry.list_models())
+
+
+def _parse_bool(value: Any, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("true", "1", "yes", "on")
+
+
+def _read_training_status(clean_sop: str) -> dict:
+    """Read persisted training progress and log tail synchronously (called in executor)."""
+    sop_dir = (TRAINING_DATA_ROOT / clean_sop).resolve()
+    if not sop_dir.is_relative_to(TRAINING_DATA_ROOT.resolve()):
+        raise ValueError("Invalid sop_name path")
+
+    progress_file = sop_dir / "progress.json"
+    log_file = sop_dir / "training.log"
+    status_data: dict[str, Any] = {
+        "sop_name": clean_sop,
+        "status": "QUEUED",
+        "epoch": 0,
+        "total_epochs": 30,
+        "progress_pct": 0.0,
+        "box_loss": 0.0,
+        "cls_loss": 0.0,
+        "map50": 0.0,
+        "message": "Waiting for training to start...",
+        "error": None,
+    }
+    if progress_file.is_file():
+        try:
+            loaded = json.loads(progress_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                status_data.update(loaded)
+        except Exception as exc:
+            logger.warning(f"Failed to parse progress.json for {clean_sop}: {exc}")
+
+    if log_file.is_file():
+        try:
+            lines = [ln for ln in log_file.read_text(encoding="utf-8", errors="ignore").splitlines() if ln]
+            status_data["logs"] = lines[-60:]
+        except Exception:
+            status_data["logs"] = []
+    return status_data
+
+
+@sio_on('start_training')
+@sio_on('training_start')
+async def on_start_training(data: dict):
+    """Execute DatasetTrainer in a background executor while streaming training_progress."""
+    raw_sop = data.get("sop_name") if isinstance(data, dict) else None
+    request_id = data.get("request_id") if isinstance(data, dict) else None
+    try:
+        clean_sop = validate_sop_name(raw_sop)
+        zip_path_raw = (data.get("zip_path") or data.get("zip") or data.get("dataset_path") or "") if isinstance(data, dict) else ""
+        if not isinstance(zip_path_raw, str) or not zip_path_raw.strip():
+            raise ValueError("zip_path is required")
+        zip_file = Path(zip_path_raw)
+        if not zip_file.is_file() or zip_file.suffix.lower() != ".zip":
+            raise FileNotFoundError(f"Dataset ZIP not found: {zip_path_raw}")
+
+        epochs = max(1, min(int(data.get("epochs", 30) or 30), 500))
+        batch_size = max(1, min(int(data.get("batch_size", 16) or 16), 256))
+        base_model = str(data.get("base_model") or "yolov8n.pt")
+        generalize_weapon = _parse_bool(data.get("generalize_weapon"), default=False)
+        target_class = data.get("target_class") or ("weapon" if generalize_weapon else clean_sop)
+
+        async with _training_lock:
+            existing_task = _active_training_tasks.get(clean_sop)
+            if existing_task is not None and not existing_task.done():
+                raise RuntimeError(f"Training job already running for '{clean_sop}'")
+
+            loop = asyncio.get_running_loop()
+            _ensure_executors()
+
+            def _emit_progress_from_worker(payload: dict) -> None:
+                if request_id:
+                    payload = {**payload, "request_id": request_id}
+
+                async def _send():
+                    if sio.connected:
+                        await sio.emit("training_progress", payload)
+
+                try:
+                    loop.call_soon_threadsafe(lambda: asyncio.create_task(_send()))
+                except RuntimeError:
+                    pass
+
+            async def _run_job():
+                try:
+                    await loop.run_in_executor(
+                        training_executor,
+                        lambda: run_training_job(
+                            zip_path=str(zip_file),
+                            sop_name=clean_sop,
+                            generalize_weapon=generalize_weapon,
+                            target_class=target_class,
+                            title=data.get("sop_title") or data.get("title"),
+                            description=data.get("sop_description") or data.get("description"),
+                            alert_title=data.get("alert_title"),
+                            alert_message=data.get("alert_message"),
+                            alert_severity=data.get("alert_severity") or "HIGH",
+                            epochs=epochs,
+                            batch_size=batch_size,
+                            base_model=base_model,
+                            base_model_sha256=data.get("base_model_sha256"),
+                            progress_callback=_emit_progress_from_worker,
+                        ),
+                    )
+                    await asyncio.to_thread(model_registry.reload)
+                    if sio.connected:
+                        await sio.emit("sync_registry", {"models": model_registry.list_models()})
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.error(f"Background training job failed for {clean_sop}: {exc}")
+                    if sio.connected:
+                        err_payload = {
+                            "sop_name": clean_sop,
+                            "status": "FAILED",
+                            "epoch": 0,
+                            "total_epochs": epochs,
+                            "progress_pct": 0.0,
+                            "box_loss": 0.0,
+                            "cls_loss": 0.0,
+                            "map50": 0.0,
+                            "message": "Training job failed.",
+                            "error": str(exc),
+                        }
+                        if request_id:
+                            err_payload["request_id"] = request_id
+                        await sio.emit("training_progress", err_payload)
+                finally:
+                    async with _training_lock:
+                        if _active_training_tasks.get(clean_sop) is asyncio.current_task():
+                            _active_training_tasks.pop(clean_sop, None)
+
+            if sio.connected:
+                queued_payload: dict[str, Any] = {
+                    "sop_name": clean_sop,
+                    "status": "QUEUED",
+                    "epoch": 0,
+                    "total_epochs": epochs,
+                    "progress_pct": 0.0,
+                    "box_loss": 0.0,
+                    "cls_loss": 0.0,
+                    "map50": 0.0,
+                    "message": "Training job queued.",
+                    "error": None,
+                }
+                if request_id:
+                    queued_payload["request_id"] = request_id
+                await sio.emit("training_progress", queued_payload)
+
+            _active_training_tasks[clean_sop] = asyncio.create_task(_run_job())
+    except Exception as exc:
+        logger.error(f"start_training rejected: {exc}")
+        if sio.connected:
+            fail_payload: dict[str, Any] = {
+                "sop_name": raw_sop,
+                "status": "FAILED",
+                "epoch": 0,
+                "total_epochs": 0,
+                "progress_pct": 0.0,
+                "box_loss": 0.0,
+                "cls_loss": 0.0,
+                "map50": 0.0,
+                "message": "Training job rejected.",
+                "error": str(exc),
+            }
+            if request_id:
+                fail_payload["request_id"] = request_id
+            await sio.emit("training_progress", fail_payload)
+
+
+@sio_on('request_training_status')
+@sio_on('training_status')
+async def on_request_training_status(data: dict):
+    """Return latest persisted training progress and log tail for an SOP."""
+    raw_sop = data.get("sop_name") if isinstance(data, dict) else None
+    request_id = data.get("request_id") if isinstance(data, dict) else None
+    try:
+        clean_sop = validate_sop_name(raw_sop)
+        status_data = await asyncio.to_thread(_read_training_status, clean_sop)
+        if request_id:
+            status_data["request_id"] = request_id
+        if sio.connected:
+            await sio.emit("training_progress", status_data)
+    except Exception as exc:
+        logger.error(f"request_training_status failed: {exc}")
+        if sio.connected:
+            err_payload: dict[str, Any] = {
+                "sop_name": raw_sop,
+                "status": "FAILED",
+                "error": str(exc),
+                "message": "Invalid training status request.",
+            }
+            if request_id:
+                err_payload["request_id"] = request_id
+            await sio.emit("training_progress", err_payload)
 
 
 @sio_on('extract_face')
@@ -325,7 +656,7 @@ async def on_extract_face(data: dict):
     """
     request_id = data.get("request_id", "")
     image_b64 = data.get("image_b64", "")
-    
+
     if not image_b64:
         if sio.connected:
             await sio.emit("extract_face_result", {
@@ -335,7 +666,7 @@ async def on_extract_face(data: dict):
             })
         return
 
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
 
     def _process_image(b64: str):
         from .enrollment_image import decode_enrollment_image
@@ -371,10 +702,10 @@ async def on_test_stream(data: dict):
     Response: { "request_id": str, "ok": bool, "message": str,
                 "resolution": [w, h] | null, "fps": float | null }
     """
-    request_id = data.get("request_id", "")
-    rtsp_url = data.get("rtsp_url", "")
+    request_id = data.get("request_id", "") if isinstance(data, dict) else ""
+    rtsp_url = data.get("rtsp_url", "") if isinstance(data, dict) else ""
 
-    if not rtsp_url:
+    if not rtsp_url or not isinstance(rtsp_url, str) or not rtsp_url.strip():
         if sio.connected:
             await sio.emit("stream_test_result", {
                 "request_id": request_id,
@@ -385,25 +716,24 @@ async def on_test_stream(data: dict):
             })
         return
 
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
 
     def _probe(url: str):
         import cv2 as _cv2
-        cap = _cv2.VideoCapture(url, _cv2.CAP_FFMPEG, [
-            _cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 3000,
-            _cv2.CAP_PROP_READ_TIMEOUT_MSEC, 3000,
-        ])
-        if not cap.isOpened():
-            cap.release()
+        cap = open_ffmpeg_capture(url, timeout_ms=3000)
+        if cap is None or not cap.isOpened():
+            if cap is not None:
+                cap.release()
             return False, "Cannot open stream — check URL, credentials, and network.", None, None
-        ret, frame = cap.read()
-        if not ret or frame is None:
+        try:
+            ret, frame = cap.read()
+            if not ret or frame is None:
+                return False, "Connected but no frame received — camera may be offline.", None, None
+            h, w = frame.shape[:2]
+            fps = cap.get(_cv2.CAP_PROP_FPS)
+            return True, "Connection successful.", [w, h], round(fps, 1)
+        finally:
             cap.release()
-            return False, "Connected but no frame received — camera may be offline.", None, None
-        h, w = frame.shape[:2]
-        fps = cap.get(_cv2.CAP_PROP_FPS)
-        cap.release()
-        return True, "Connection successful.", [w, h], round(fps, 1)
 
     try:
         ok, message, resolution, fps = await asyncio.wait_for(
@@ -412,7 +742,7 @@ async def on_test_stream(data: dict):
         )
     except asyncio.TimeoutError:
         ok, message, resolution, fps = False, "Connection timed out (>8s). Verify the IP and RTSP path.", None, None
-    except Exception as exc:
+    except Exception:
         ok, message, resolution, fps = False, 'Stream verification failed.', None, None
 
     if sio.connected:
@@ -434,6 +764,10 @@ async def on_sync_zones(data: dict):
     """
     camera_id = data.get("camera_id") if isinstance(data, dict) else None
     zones = data.get("zones", []) if isinstance(data, dict) else []
+    if camera_id and camera_id in active_camera_configs:
+        active_camera_configs[camera_id]["zones"] = list(zones)
+    if camera_id and camera_id in active_wrongway_detectors:
+        active_wrongway_detectors[camera_id].update_lines(zones)
     if camera_id and camera_id in active_intrusion_detectors:
         active_intrusion_detectors[camera_id].update_zones(zones)
         logger.info(f"Camera {camera_id}: zones live-updated ({len(zones)} zone(s))")
@@ -457,13 +791,14 @@ async def on_clip_search(data: dict):
             })
         return
 
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     results = await loop.run_in_executor(None, clip_search.search, query)
+    stats = await loop.run_in_executor(None, clip_search.get_index_stats)
     if sio.connected:
         await sio.emit("clip_search_result", {
             "request_id": request_id,
             "results": results,
-            "stats": clip_search.get_index_stats(),
+            "stats": stats,
         })
     logger.info(f"CLIP search '{query}': {len(results)} results")
 
@@ -478,10 +813,10 @@ async def on_request_forecast(data: dict):
     request_id = data.get("request_id", "")
     camera_id = data.get("camera_id")
 
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     forecast = await loop.run_in_executor(None, forecast_engine.forecast, camera_id)
     anomalies = await loop.run_in_executor(None, forecast_engine.get_anomalies, camera_id)
-    stats = forecast_engine.get_stats()
+    stats = await loop.run_in_executor(None, forecast_engine.get_stats, camera_id)
 
     if sio.connected:
         await sio.emit("forecast_result", {
@@ -491,6 +826,7 @@ async def on_request_forecast(data: dict):
             "stats": stats,
         })
     logger.info(f"Forecast generated: {len(forecast)} predictions, {len(anomalies)} anomalies")
+
 
 async def health_heartbeat():
     """Emit periodic camera_status heartbeat for all active streams."""
@@ -557,6 +893,7 @@ async def process_camera(camera: dict):
     Dedicated processing loop for a single camera.
     Runs detection, tracking, intrusion, and face recognition.
     """
+    _ensure_executors()
     camera_id = camera["id"]
     rtsp_url = camera.get("rtsp_url", "")
     # 🐦 Frigate dual-stream: use low-res stream for AI, high-res for recording
@@ -566,7 +903,9 @@ async def process_camera(camera: dict):
     camera_detector = None
     camera_weapon_specialist = None
     camera_fire_specialist = None
+    fire_negative_detector = None
     model_path = None
+    last_loaded_model_name = None
     # Continuous bounded scanning. Actual latency depends on capture, inference and verification.
     continuous_scan = True
     active_cam_count = max(len(camera_manager.ids()), 1)
@@ -601,7 +940,12 @@ async def process_camera(camera: dict):
     stationary_classifier = StationaryMotionClassifier()
     # ── Per-camera advanced AI analyzers ──────────────────────────────────
     congestion_detector = CongestionDetector()
-    speed_estimator = SpeedEstimator()
+    ppm_val = camera.get("pixels_per_meter")
+    speed_limit_val = camera.get("speed_limit_kmh")
+    speed_estimator = SpeedEstimator(SpeedConfig(
+        pixels_per_meter=float(ppm_val) if ppm_val is not None else None,
+        speed_limit_kmh=float(speed_limit_val) if speed_limit_val is not None else 50.0,
+    ))
     wrongway_detector = WrongWayDetector()
     fall_detector = FallDetector()
     fight_detector = FightDetector()
@@ -621,26 +965,29 @@ async def process_camera(camera: dict):
         'fire', 'flame', 'smoke',
     ])
 
-    # Sync zones from the camera payload received from backend
-    zones = camera.get("zones", [])
+    # Sync zones and directional lines from the camera payload received from backend
+    zones = active_camera_configs.get(camera_id, camera).get("zones", [])
     if zones:
         intrusion_detector.update_zones(zones)
         logger.info(f"Camera {camera_id}: loaded {len(zones)} intrusion zone(s)")
+    wrongway_lines = camera.get("wrong_way_lines") or camera.get("lines") or zones
+    if wrongway_lines:
+        wrongway_detector.update_lines(wrongway_lines)
 
     # Register so live zone updates can be pushed without restarting this task
     active_intrusion_detectors[camera_id] = intrusion_detector
+    active_wrongway_detectors[camera_id] = wrongway_detector
 
     logger.info(f"Starting processing for camera {camera_id} SOP={sop_name or 'default'}")
 
-    # 🐦 Frigate dual-stream: detect on low-res, keep record stream separate
-    stream = StreamHandler(source=detect_url if detect_url else 0)
+    # 🐦 Frigate dual-stream: detect on low-res, keep record stream separate; never fall back to host webcam 0.
+    stream = StreamHandler(source=detect_url)
     active_streams[camera_id] = stream
-    motion = MotionDetector()   # Frigate-style: skip YOLO when nothing moves
-    _motion_initialized = False  # lazy-init once first frame size is known
+    motion = MotionDetector()   # Frigate-style: skip YOLO when nothing moves (disabled while continuous_scan=True)
 
     try:
         stream.start()
-    except Exception as e:
+    except Exception:
         logger.error(f"Camera {camera_id}: stream start failed; capture unavailable")
 
     # The processing loop reports offline until real frames arrive.
@@ -649,12 +996,46 @@ async def process_camera(camera: dict):
     max_errors = 10
     last_status: str | None = None  # track last emitted status to avoid spamming
     status_report_interval = 5     # emit status every N seconds (5s for responsive UI)
-    last_status_report = 0.0
+    last_status_report = float('-inf')
     last_tracked_for_display: list = []  # latest detections for annotation
     last_detection_masks = None
     last_inference_sequence = -1
+    prev_masks = [dict(m) for m in active_camera_configs.get(camera_id, camera).get("privacy_masks", [])]
 
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
+
+    async def _drain_background_workers():
+        """Consume completed background collection/enrichment results even during stalls."""
+        collection.result()
+        completed = enrichment.result()
+        if completed is None:
+            return
+        current_masks = active_camera_configs.get(camera_id, camera).get('privacy_masks', [])
+        if stream.is_online and completed[0] == current_masks and sio.connected:
+            _, source_time, faces, plates, identities = completed
+            for face in faces:
+                await sio.emit("face_event", {
+                    "camera_id": camera_id, "person_id": face.get("person_id"),
+                    "person_name": face.get("person_name"), "is_known": face["is_known"],
+                    "confidence": float(face["confidence"]),
+                    "quality_ok": face.get('quality_ok', False),
+                    "confirmed": face.get('confirmed', False),
+                    "alert_enabled": face.get('alert_enabled', False),
+                    "alert_message": face.get('alert_message'),
+                    "timestamp": source_time,
+                })
+            for evt in plates:
+                await sio.emit('plate_detected', {**evt, 'camera_id': camera_id, 'timestamp': source_time})
+            for evt in identities:
+                await sio.emit('reid_match', {**evt, 'camera_id': camera_id, 'timestamp': source_time})
+
+    def _reset_privacy_state():
+        nonlocal weapon_gate, fire_gate, last_tracked_for_display
+        weapon_gate = WeaponGate()
+        fire_gate = FireGate()
+        tracker.reset()
+        recent_threat_boxes.clear()
+        last_tracked_for_display = []
 
     # Shared JPEG encoder — runs in executor, decoupled from detection loop
     def _encode_and_emit_frame(f, dets, masks):
@@ -718,7 +1099,7 @@ async def process_camera(camera: dict):
         h, w = annotated.shape[:2]
         if w > 640:
             scale = 640 / w
-            annotated = _cv2e.resize(annotated, (640, int(h * scale)))
+            annotated = _cv2e.resize(annotated, (640, max(1, int(h * scale))))
         ok, buf = _cv2e.imencode('.jpg', annotated, [_cv2e.IMWRITE_JPEG_QUALITY, 45])
         if not ok or buf is None:
             return None
@@ -741,7 +1122,7 @@ async def process_camera(camera: dict):
                         if jpeg_b64 and masks == active_camera_configs.get(camera_id, camera).get("privacy_masks", []):
                             await sio.emit("frame", {"camera_id": camera_id, "data": jpeg_b64})
                             last_sequence = sequence
-                await asyncio.sleep(0.05)  # Fluid 20 FPS streaming (cuts encode overhead by 33%!)
+                await asyncio.sleep(0.05)  # Fluid 20 FPS streaming
             except asyncio.CancelledError:
                 break
             except Exception as pub_err:
@@ -753,6 +1134,8 @@ async def process_camera(camera: dict):
     try:
         while True:
             try:
+                await _drain_background_workers()
+
                 # ── Camera status heartbeat ──────────────────────────────────────
                 now = time.monotonic()
                 current_status = "ONLINE" if stream.is_online else "OFFLINE"
@@ -773,44 +1156,62 @@ async def process_camera(camera: dict):
 
                 if camera_detector is None:
                     camera_detector, model_path = await get_camera_detector(sop_name, camera_id=camera_id)
-                    # Respect explicitly selected custom detectors; augment only open-vocabulary models.
+                    # Respect explicitly selected custom detectors; keep FireSpecialist active on fire_smoke SOP.
                     camera_weapon_specialist = weapon_specialist if 'world' in str(model_path).lower() else None
-                    camera_fire_specialist = fire_specialist if 'world' in str(model_path).lower() else None
+                    camera_fire_specialist = fire_specialist if (
+                        fire_specialist is not None and ('world' in str(model_path).lower() or _is_fire_sop(sop_name))
+                    ) else None
+                    fire_negative_detector = camera_detector if ('world' in str(model_path).lower() or not detector.is_loaded()) else detector
                     active_camera_detectors[camera_id] = camera_detector
+                    last_loaded_model_name = camera_detector.model_name
                     logger.info("Camera %s model=%s continuous_scan=%s", camera_id, model_path, continuous_scan)
+                elif getattr(camera_detector, "model_name", None) != last_loaded_model_name:
+                    model_path = camera_detector.model_name
+                    last_loaded_model_name = model_path
+                    sop_config = model_registry.get_sop_config(sop_name)
+                    camera_weapon_specialist = weapon_specialist if 'world' in str(model_path).lower() else None
+                    camera_fire_specialist = fire_specialist if (
+                        fire_specialist is not None and ('world' in str(model_path).lower() or _is_fire_sop(sop_name))
+                    ) else None
+                    fire_negative_detector = camera_detector if ('world' in str(model_path).lower() or not detector.is_loaded()) else detector
 
                 frame, sequence = stream.get_frame_with_sequence()
                 if frame is None or sequence == last_inference_sequence:
                     await asyncio.sleep(0.01)
                     continue
                 last_inference_sequence = sequence
-                masks = active_camera_configs.get(camera_id, camera).get("privacy_masks", [])
+
+                zones = active_camera_configs.get(camera_id, camera).get("zones", [])
+                masks = [dict(m) for m in active_camera_configs.get(camera_id, camera).get("privacy_masks", [])]
+                if masks != prev_masks:
+                    _reset_privacy_state()
+                    prev_masks = masks
+
                 frame = await asyncio.to_thread(apply_privacy_masks, frame, masks)
                 if frame is None or getattr(frame, "size", 0) == 0:
                     await asyncio.sleep(0.01)
                     continue
 
-                # ── Motion gating ────────────────────────────────────────────────
-                import cv2 as _cv2_motion
-                gray_for_motion = _cv2_motion.cvtColor(frame, _cv2_motion.COLOR_BGR2GRAY)
-                if not _motion_initialized:
-                    fh_m, fw_m = gray_for_motion.shape[:2]
-                    motion.__init__(frame_shape=(fh_m, fw_m))
-                    _motion_initialized = True
-
-                motion_boxes = motion.detect(gray_for_motion)
-                has_human_or_hand = any(d.get('object_type') in ('person', 'hand') for d in last_tracked_for_display)
-                has_active_activity = bool(motion_boxes) or _last_frame_had_threat or bool(last_tracked_for_display) or has_human_or_hand
-                if not schedule.due(time.monotonic(), has_active_activity, _last_frame_had_threat):
+                # ── Motion gating (skipped while continuous_scan=True) ───────────
+                if continuous_scan:
+                    has_active_activity = True
+                else:
+                    motion_boxes = await loop.run_in_executor(inference_executor, motion.detect_from_bgr, frame)
+                    has_human_or_hand = any(d.get('object_type') in ('person', 'hand') for d in last_tracked_for_display)
+                    has_active_activity = bool(motion_boxes) or _last_frame_had_threat or bool(last_tracked_for_display) or has_human_or_hand
+                    if not schedule.due(time.monotonic(), has_active_activity, _last_frame_had_threat):
+                        await asyncio.sleep(0.005)
+                        continue
+                if continuous_scan and not schedule.due(time.monotonic(), True, _last_frame_had_threat):
                     await asyncio.sleep(0.005)
                     continue
 
                 # ── YOLO inference at 640px ──────────────────────────────────────
                 fh, fw = frame.shape[:2]
                 yolo_w = 640
-                yolo_h = int(fh * (yolo_w / fw))
+                yolo_h = max(1, int(fh * (yolo_w / max(fw, 1))))
                 import cv2 as _cv2_yolo
-                resized_frame = _cv2_yolo.resize(frame, (yolo_w, yolo_h))
+                resized_frame = await loop.run_in_executor(inference_executor, _cv2_yolo.resize, frame, (yolo_w, yolo_h))
 
                 inference_started = time.monotonic()
                 schedule.started(inference_started)
@@ -828,22 +1229,41 @@ async def process_camera(camera: dict):
                     metrics_count = 0
                     metrics_inference_ms = 0.0
                 if masks != active_camera_configs.get(camera_id, camera).get("privacy_masks", []):
-                    fire_gate = FireGate()
-                    last_tracked_for_display = []
+                    _reset_privacy_state()
                     continue
 
-                # Map boxes back to original resolution
+                # Map boxes back to original resolution with 1px minimum size clamp
                 scale_x = fw / yolo_w
                 scale_y = fh / yolo_h
                 for d in raw_detections:
                     if 'box' in d:
                         x1, y1, x2, y2 = d['box']
-                        d['box'] = [int(x1*scale_x), int(y1*scale_y), int(x2*scale_x), int(y2*scale_y)]
+                        sx1 = max(0, min(fw - 1, int(x1 * scale_x)))
+                        sy1 = max(0, min(fh - 1, int(y1 * scale_y)))
+                        sx2 = max(sx1 + 1, min(fw, int(x2 * scale_x)))
+                        sy2 = max(sy1 + 1, min(fh, int(y2 * scale_y)))
+                        d['box'] = [sx1, sy1, sx2, sy2]
 
                 # Verify fresh native-resolution crops BEFORE tracking, UI, rules or persistence.
                 raw_detections = await loop.run_in_executor(
-                    inference_executor, add_fire_candidates, frame, raw_detections, camera_fire_specialist, camera_detector
+                    inference_executor, add_fire_candidates, frame, raw_detections, camera_fire_specialist, fire_negative_detector
                 )
+                if (
+                    _is_fire_sop(sop_name)
+                    and fire_negative_detector is not None
+                    and fire_negative_detector is not camera_detector
+                    and any(d.get('object_type') in FIRE_LABELS for d in raw_detections)
+                ):
+                    neg_full = await loop.run_in_executor(inference_executor, fire_negative_detector.detect, resized_frame)
+                    for nd in neg_full:
+                        if str(nd.get('object_type', '')).lower() in {n.lower() for n in FIRE_NEGATIVES} and 'box' in nd:
+                            x1, y1, x2, y2 = nd['box']
+                            sx1 = max(0, min(fw - 1, int(x1 * scale_x)))
+                            sy1 = max(0, min(fh - 1, int(y1 * scale_y)))
+                            sx2 = max(sx1 + 1, min(fw, int(x2 * scale_x)))
+                            sy2 = max(sy1 + 1, min(fh, int(y2 * scale_y)))
+                            raw_detections.append({**nd, 'box': [sx1, sy1, sx2, sy2]})
+
                 raw_detections = await loop.run_in_executor(
                     inference_executor, weapon_gate.filter, frame, raw_detections, time.monotonic(),
                     (lambda image, det: camera_weapon_specialist.crosscheck(image, det, camera_detector))
@@ -851,18 +1271,16 @@ async def process_camera(camera: dict):
                 )
                 raw_detections = await loop.run_in_executor(
                     inference_executor, fire_gate.filter, frame, raw_detections, time.monotonic(),
-                    (lambda image, det: camera_fire_specialist.crosscheck(image, det, camera_detector)
+                    (lambda image, det: camera_fire_specialist.crosscheck(image, det, fire_negative_detector)
                      if det.get('fire_specialist') and camera_fire_specialist is not None
-                     else camera_detector.crosscheck_fire(image, det))
+                     else camera_detector.crosscheck_fire(image, det, negative_detector=fire_negative_detector))
                 )
                 if metrics_elapsed >= 10:
                     logger.info('Camera %s fire verification=%s', camera_id, fire_gate.stats)
                     logger.info('Camera %s weapon verification=%s checked_pipeline_ms=%.1f', camera_id,
                                 weapon_gate.stats, (time.monotonic()-inference_started)*1000)
                 if masks != active_camera_configs.get(camera_id, camera).get("privacy_masks", []):
-                    weapon_gate = WeaponGate()
-                    fire_gate = FireGate()
-                    last_tracked_for_display = []
+                    _reset_privacy_state()
                     continue
                 tracked = tracker.update(raw_detections)
 
@@ -874,29 +1292,18 @@ async def process_camera(camera: dict):
                     })
                     last_person_count = time.monotonic()
 
-                # ── Stationary motion classification ─────────────────────────────
-                active_track_ids: set[str] = set()
-                visible_tracked: list[dict] = []
-                for det in tracked:
-                    tid = det.get("track_id", "")
-                    active_track_ids.add(tid)
-                    motionless = det.get("motionless_count", 0)
-                    thresh = get_stationary_threshold(det["object_type"])
+                # ── Stationary motion classification (offloaded off event loop) ──
+                visible_tracked, active_track_ids = await loop.run_in_executor(
+                    inference_executor,
+                    lambda: stationary_classifier.update(
+                        tracked,
+                        frame,
+                        zones=zones,
+                        stationary_frames=STATIONARY_FRAMES,
+                        threat_classes=THREAT_CLASSES,
+                    ),
+                )
 
-                    if det['object_type'] not in THREAT_CLASSES and det['object_type'] not in ('hand',) and not zones and thresh.motion_classifier_enabled and motionless >= STATIONARY_FRAMES:
-                        _sb = det.get("smooth_box") or det.get("box")
-                        if _sb and len(_sb) >= 4:
-                            median_box = (int(_sb[0]), int(_sb[1]), int(_sb[2]), int(_sb[3]))
-                            stationary_classifier.ensure_anchor(tid, frame, median_box)
-                        _rb = det.get("box")
-                        if _rb and len(_rb) >= 4:
-                            raw_box = (int(_rb[0]), int(_rb[1]), int(_rb[2]), int(_rb[3]))
-                            if stationary_classifier.evaluate(tid, frame, raw_box):
-                                continue
-                        stationary_classifier.on_active(tid)
-
-                    visible_tracked.append(det)
-                
                 # ── Threat detection & persistence buffer ────────────────────────
                 custom_target = (sop_config.get('target_class') or '').lower() if sop_config else ''
                 frame_threats = [
@@ -910,6 +1317,7 @@ async def process_camera(camera: dict):
                 ]
                 _last_frame_had_threat = bool(frame_threats)
 
+                now = time.monotonic()
                 for td in frame_threats:
                     t_name = td.get('object_type', '').lower()
                     if t_name in FIRE_LABELS:
@@ -931,8 +1339,6 @@ async def process_camera(camera: dict):
                 last_tracked_for_display = list(visible_tracked) + active_persistent_threats
                 last_detection_masks = masks
 
-                stationary_classifier.cleanup(active_track_ids)
-
                 # ── Verified threats first; the 2s cooldown only deduplicates repeats
                 if sio.connected:
                     for threat_det in frame_threats:
@@ -941,7 +1347,9 @@ async def process_camera(camera: dict):
                         is_weapon_threat = threat_type in ('WEAPON', 'KNIFE', 'GUN', 'BAT', 'PISTOL', 'RIFLE') or threat_det.get('object_type') == 'weapon'
 
                         is_custom_sop = bool(
-                            sop_config and sop_config.get('sop_name') not in ('weapon_detection', 'default', None)
+                            sop_config and sop_config.get('sop_name') not in ('weapon_detection', 'fire_smoke', 'fire', 'general_detection', 'default', None)
+                            and not is_fire_threat
+                            and not is_weapon_threat
                             and (
                                 (sop_config.get('target_class') or '').lower() in threat_det.get('object_type', '').lower()
                                 or (sop_config.get('target_class') or '').lower() in threat_det.get('raw_label', '').lower()
@@ -972,7 +1380,7 @@ async def process_camera(camera: dict):
 
                         threat_family = weapon_family(threat_det) if is_weapon_threat else obj_type
                         threat_key = f"{camera_id}:{alert_type}:{threat_family}"
-                        if (now - last_threat_alert_time.get(threat_key, 0)) >= 2.0:
+                        if (now - last_threat_alert_time.get(threat_key, float('-inf'))) >= 2.0:
                             last_threat_alert_time[threat_key] = now
                             await sio.emit("threat_alert", {
                                 "camera_id": camera_id,
@@ -998,12 +1406,17 @@ async def process_camera(camera: dict):
                 if visible_tracked:
                     for evt in fall_detector.analyze(visible_tracked):
                         if sio.connected:
-                            fp = {"camera_id": camera_id, "track_id": evt["track_id"],
-                                  "event_type": "FALL_DETECTED", "confidence": float(evt.get("confidence", 0)),
-                                  "timestamp": datetime.now(timezone.utc).isoformat()}
-                            await sio.emit("threat_alert", {**fp, "object_type": "FALL_DETECTED",
-                                           "alert_type": "FALL_DETECTED", "severity": "HIGH",
-                                           "message": f"⚠️ PERSON FALLEN on camera {camera_id}"})
+                            fp = {
+                                "camera_id": camera_id,
+                                "track_id": evt["track_id"],
+                                "event_type": "FALL_DETECTED",
+                                "object_type": "FALL_DETECTED",
+                                "severity": "HIGH",
+                                "message": f"⚠️ PERSON FALLEN on camera {camera_id}",
+                                "confidence": float(evt.get("confidence", 0)),
+                                "angle_from_vertical": evt.get("angle_from_vertical"),
+                                "timestamp": datetime.now(timezone.utc).isoformat(),
+                            }
                             await sio.emit("safety_event", fp)
                             logger.warning(f"FALL DETECTED on camera {camera_id}")
 
@@ -1011,13 +1424,17 @@ async def process_camera(camera: dict):
                 if visible_tracked:
                     for evt in fight_detector.analyze(visible_tracked):
                         if sio.connected:
-                            fgt = {"camera_id": camera_id, "track_ids": evt["track_ids"],
-                                   "event_type": "FIGHT_DETECTED", "confidence": float(evt.get("confidence", 0)),
-                                   "proximity_px": evt.get("proximity_px"),
-                                   "timestamp": datetime.now(timezone.utc).isoformat()}
-                            await sio.emit("threat_alert", {**fgt, "object_type": "FIGHT_DETECTED",
-                                           "alert_type": "FIGHT_DETECTED", "severity": "CRITICAL",
-                                           "message": f"⚠️ FIGHT DETECTED on camera {camera_id}"})
+                            fgt = {
+                                "camera_id": camera_id,
+                                "track_ids": evt["track_ids"],
+                                "event_type": "FIGHT_DETECTED",
+                                "object_type": "FIGHT_DETECTED",
+                                "severity": "CRITICAL",
+                                "message": f"⚠️ FIGHT DETECTED on camera {camera_id}",
+                                "confidence": float(evt.get("confidence", 0)),
+                                "proximity_px": evt.get("proximity_px"),
+                                "timestamp": datetime.now(timezone.utc).isoformat(),
+                            }
                             await sio.emit("safety_event", fgt)
                             logger.warning(f"FIGHT DETECTED on camera {camera_id}")
 
@@ -1044,7 +1461,7 @@ async def process_camera(camera: dict):
                         if float(det.get("confidence", 0)) < camera_detector.confidence:
                             continue  # Weak verification candidates are not routine alerts.
                         tid = str(det.get("track_id") or det["object_type"])
-                        if (now - last_track_detection_emitted.get(tid, 0)) >= 10.0:
+                        if (now - last_track_detection_emitted.get(tid, float('-inf'))) >= 10.0:
                             last_track_detection_emitted[tid] = now
                             await sio.emit("detection", {
                                 "camera_id": camera_id,
@@ -1071,26 +1488,8 @@ async def process_camera(camera: dict):
                         "record_url": record_url,
                     })
 
-                # Consume completed work without awaiting a slow model. Results
-                # retain source time and are dropped after privacy-mask changes.
-                completed = enrichment.result()
-                if completed is not None and completed[0] == active_camera_configs.get(camera_id, camera).get('privacy_masks', []) and sio.connected:
-                    _, source_time, faces, plates, identities = completed
-                    for face in faces:
-                            await sio.emit("face_event", {
-                                "camera_id": camera_id, "person_id": face.get("person_id"),
-                                "person_name": face.get("person_name"), "is_known": face["is_known"],
-                                "confidence": float(face["confidence"]),
-                                "quality_ok": face.get('quality_ok', False),
-                                "confirmed": face.get('confirmed', False),
-                                "alert_enabled": face.get('alert_enabled', False),
-                                "alert_message": face.get('alert_message'),
-                                "timestamp": source_time,
-                            })
-                    for evt in plates:
-                        await sio.emit('plate_detected', {**evt, 'camera_id': camera_id, 'timestamp': source_time})
-                    for evt in identities:
-                        await sio.emit('reid_match', {**evt, 'camera_id': camera_id, 'timestamp': source_time})
+                # Consume completed enrichment work without awaiting a slow model.
+                await _drain_background_workers()
                 if time.monotonic() - last_auxiliary_run >= (1.0 if camera.get('attendance_role', 'OFF') != 'OFF' else 2.5):
                     if enrichment.submit(analyze_enrichment, frame, [dict(d) for d in visible_tracked],
                                          camera_id, [dict(m) for m in masks], datetime.now(timezone.utc).isoformat(),
@@ -1140,7 +1539,6 @@ async def process_camera(camera: dict):
                             })
 
                 # ── Predictive forecasting ───────────────────────────────────────
-                # FIXED: record_event(camera_id, object_type, count=1) has no 'confidence' kwarg
                 for det in visible_tracked:
                     forecast_engine.record_event(
                         camera_id=camera_id,
@@ -1150,6 +1548,8 @@ async def process_camera(camera: dict):
                 speed_estimator.cleanup(active_track_ids)
                 wrongway_detector.cleanup(active_track_ids)
                 fall_detector.cleanup(active_track_ids)
+                fight_detector.cleanup(active_track_ids)
+                ppe_detector.cleanup(active_track_ids)
                 for tid in [k for k in last_track_detection_emitted if k not in active_track_ids]:
                     del last_track_detection_emitted[tid]
 
@@ -1179,11 +1579,13 @@ async def process_camera(camera: dict):
         if active_streams.get(camera_id) is stream:
             active_streams.pop(camera_id, None)
             active_intrusion_detectors.pop(camera_id, None)
+            active_wrongway_detectors.pop(camera_id, None)
             active_camera_detectors.pop(camera_id, None)
 
 
 async def main():
     global weapon_specialist, fire_specialist
+    _ensure_executors()
     logger.info("Starting Madad Vision AI Engine...")
     specialist_path = os.getenv('WEAPON_MODEL_PATH')
     if specialist_path:
@@ -1212,11 +1614,20 @@ async def main():
             _heartbeat_task.cancel()
             await asyncio.gather(_heartbeat_task, return_exceptions=True)
         await asyncio.gather(connect_task, return_exceptions=True)
+        async with _training_lock:
+            training_tasks = list(_active_training_tasks.values())
+            for task in training_tasks:
+                task.cancel()
+            if training_tasks:
+                await asyncio.gather(*training_tasks, return_exceptions=True)
+            _active_training_tasks.clear()
         await camera_manager.shutdown_all()
         for stream in active_streams.values():
             await asyncio.to_thread(stream.stop)
         active_intrusion_detectors.clear()
+        active_wrongway_detectors.clear()
         await close_client(sio)
+        _shutdown_executors()
         logger.info("AI engine stopped")
 
 

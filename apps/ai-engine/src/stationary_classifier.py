@@ -313,6 +313,49 @@ class StationaryMotionClassifier:
         if stale:
             logger.debug("StationaryClassifier: cleaned up %d stale track(s)", len(stale))
 
+    def update(
+        self,
+        tracked: list[dict],
+        bgr_frame: np.ndarray,
+        *,
+        zones: list | None = None,
+        stationary_frames: int = 50,
+        threat_classes: frozenset[str] | set[str] = frozenset(),
+    ) -> tuple[list[dict], set[str]]:
+        """Evaluate stationary state for all tracks in one offloaded pass."""
+        active_track_ids: set[str] = set()
+        visible_tracked: list[dict] = []
+        for det in tracked:
+            tid = str(det.get("track_id") or "")
+            active_track_ids.add(tid)
+            motionless = det.get("motionless_count", 0)
+            obj_type = det.get("object_type", "")
+            thresh = get_stationary_threshold(obj_type)
+
+            if (
+                tid
+                and obj_type not in threat_classes
+                and obj_type not in ("hand",)
+                and not zones
+                and thresh.motion_classifier_enabled
+                and motionless >= stationary_frames
+            ):
+                _sb = det.get("smooth_box") or det.get("box")
+                if _sb and len(_sb) >= 4:
+                    median_box = (int(_sb[0]), int(_sb[1]), int(_sb[2]), int(_sb[3]))
+                    self.ensure_anchor(tid, bgr_frame, median_box)
+                _rb = det.get("box")
+                if _rb and len(_rb) >= 4:
+                    raw_box = (int(_rb[0]), int(_rb[1]), int(_rb[2]), int(_rb[3]))
+                    if self.evaluate(tid, bgr_frame, raw_box):
+                        continue
+                self.on_active(tid)
+
+            visible_tracked.append(det)
+
+        self.cleanup(active_track_ids)
+        return visible_tracked, active_track_ids
+
     # ── Private helpers ───────────────────────────────────────────────────
 
     def _reset(self, track_id: str) -> None:

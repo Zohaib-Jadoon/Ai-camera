@@ -14,11 +14,15 @@ Usage:
 
 import os
 import cv2
+import tempfile
+import threading
 import uuid
 import json
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
+
+from .model_registry import validate_sop_name
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +34,18 @@ MAX_FRAMES_PER_SOP = int(os.getenv("MAX_TRAINING_FRAMES", "5000"))
 
 COLLECT_ENABLED = os.getenv("COLLECT_TRAINING_DATA", "false").lower() == "true"
 
+_SOP_LOCKS_GUARD = threading.Lock()
+_SOP_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _get_sop_lock(sop_name: str) -> threading.RLock:
+    with _SOP_LOCKS_GUARD:
+        lock = _SOP_LOCKS.get(sop_name)
+        if lock is None:
+            lock = threading.RLock()
+            _SOP_LOCKS[sop_name] = lock
+        return lock
+
 
 class DataCollector:
     """
@@ -40,24 +56,30 @@ class DataCollector:
     """
 
     def __init__(self, sop_name: str):
-        self.sop_name = sop_name
+        self.sop_name = validate_sop_name(sop_name)
         self.enabled = COLLECT_ENABLED
+        self._lock = _get_sop_lock(self.sop_name)
         self._frame_count = 0
         # Always initialize _meta so stats() is safe even when disabled
-        self._meta: dict = {"frame_count": 0, "classes": {}, "sop": sop_name}
+        self._meta: dict = {"frame_count": 0, "classes": {}, "sop": self.sop_name}
 
         if not self.enabled:
-            logger.debug(f"DataCollector disabled (set COLLECT_TRAINING_DATA=true to enable)")
+            logger.debug("DataCollector disabled (set COLLECT_TRAINING_DATA=true to enable)")
             return
 
-        self.images_dir = DATASETS_ROOT / sop_name / "images"
-        self.labels_dir = DATASETS_ROOT / sop_name / "labels"
+        sop_root = (DATASETS_ROOT / self.sop_name).resolve()
+        if not sop_root.is_relative_to(DATASETS_ROOT.resolve()):
+            raise ValueError("Invalid sop_name path")
+
+        self.images_dir = sop_root / "images"
+        self.labels_dir = sop_root / "labels"
         self.images_dir.mkdir(parents=True, exist_ok=True)
         self.labels_dir.mkdir(parents=True, exist_ok=True)
 
-        self._meta_path = DATASETS_ROOT / sop_name / "meta.json"
-        self._meta = self._load_meta()
-        logger.info(f"DataCollector ready for SOP '{sop_name}' — {self._meta['frame_count']} frames collected so far")
+        self._meta_path = sop_root / "meta.json"
+        with self._lock:
+            self._meta = self._load_meta()
+        logger.info(f"DataCollector ready for SOP '{self.sop_name}' — {self._meta['frame_count']} frames collected so far")
 
     # ------------------------------------------------------------------ #
     #  Public API                                                          #
@@ -70,46 +92,51 @@ class DataCollector:
         detections: list of dicts from Detector.detect() — each must have:
             object_type (str), confidence (float), box ([x1,y1,x2,y2] pixels)
         """
-        if not self.enabled or frame is None or not detections:
+        if not self.enabled or frame is None or getattr(frame, "size", 0) == 0 or not detections:
             return
 
-        if self._meta["frame_count"] >= MAX_FRAMES_PER_SOP:
-            self._rotate_oldest()
-
-        frame_id = str(uuid.uuid4())[:8]
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        name = f"{ts}_{frame_id}"
-
-        # Save image
-        img_path = self.images_dir / f"{name}.jpg"
-        cv2.imwrite(str(img_path), frame)
-
-        # Save YOLO label file
         h, w = frame.shape[:2]
-        label_lines = []
-        for det in detections:
-            cls_id = self._class_id(det["object_type"])
-            x1, y1, x2, y2 = det["box"]
-            cx = ((x1 + x2) / 2) / w
-            cy = ((y1 + y2) / 2) / h
-            bw = (x2 - x1) / w
-            bh = (y2 - y1) / h
-            label_lines.append(f"{cls_id} {cx:.6f} {cy:.6f} {bw:.6f} {bh:.6f}")
+        if w <= 0 or h <= 0:
+            return
 
-        lbl_path = self.labels_dir / f"{name}.txt"
-        lbl_path.write_text("\n".join(label_lines))
+        with self._lock:
+            if self._meta["frame_count"] >= MAX_FRAMES_PER_SOP:
+                self._rotate_oldest()
 
-        self._meta["frame_count"] += 1
-        self._save_meta()
+            frame_id = str(uuid.uuid4())[:8]
+            ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            name = f"{ts}_{frame_id}"
+
+            # Save image
+            img_path = self.images_dir / f"{name}.jpg"
+            cv2.imwrite(str(img_path), frame)
+
+            # Save YOLO label file
+            label_lines = []
+            for det in detections:
+                cls_id = self._class_id(det["object_type"])
+                x1, y1, x2, y2 = det["box"]
+                cx = ((x1 + x2) / 2) / w
+                cy = ((y1 + y2) / 2) / h
+                bw = (x2 - x1) / w
+                bh = (y2 - y1) / h
+                label_lines.append(f"{cls_id} {cx:.6f} {cy:.6f} {bw:.6f} {bh:.6f}")
+
+            lbl_path = self.labels_dir / f"{name}.txt"
+            lbl_path.write_text("\n".join(label_lines), encoding="utf-8")
+
+            self._meta["frame_count"] += 1
+            self._save_meta()
 
     def stats(self) -> dict:
         """Return current collection statistics."""
-        return {
-            "sop": self.sop_name,
-            "enabled": self.enabled,
-            "frame_count": self._meta.get("frame_count", 0),
-            "classes": self._meta.get("classes", {}),
-        }
+        with self._lock:
+            return {
+                "sop": self.sop_name,
+                "enabled": self.enabled,
+                "frame_count": self._meta.get("frame_count", 0),
+                "classes": dict(self._meta.get("classes", {})),
+            }
 
     # ------------------------------------------------------------------ #
     #  Internals                                                           #
@@ -124,13 +151,31 @@ class DataCollector:
 
     def _load_meta(self) -> dict:
         if self._meta_path.exists():
-            with open(self._meta_path) as f:
-                return json.load(f)
+            try:
+                with open(self._meta_path, encoding="utf-8") as f:
+                    data = json.load(f)
+                    if isinstance(data, dict):
+                        return data
+            except Exception as e:
+                logger.warning(f"Failed to load collector meta: {e}")
         return {"frame_count": 0, "classes": {}, "sop": self.sop_name}
 
     def _save_meta(self) -> None:
-        with open(self._meta_path, "w") as f:
-            json.dump(self._meta, f, indent=2)
+        self._meta_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(self._meta_path.parent),
+            prefix=".meta_",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(self._meta, f, indent=2)
+                f.flush()
+            os.replace(tmp_path, self._meta_path)
+        except Exception as e:
+            logger.warning(f"Failed to save collector meta: {e}")
+            tmp_path.unlink(missing_ok=True)
 
     def _rotate_oldest(self) -> None:
         """Delete the oldest 10% of frames when the cap is hit."""

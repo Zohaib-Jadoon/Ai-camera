@@ -8,11 +8,30 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 
-# Native capture and model packages are mocked to run without GPU/CUDA requirement in test suite
-with patch.dict('sys.modules', {'cv2': MagicMock(), 'ultralytics': None, 'ultralytics.utils': None, 'insightface': None}):
+# Native capture and model packages are mocked to run without GPU/CUDA requirement in test suite.
+# Pre-import torch before sys.modules patching so C-extension state is never partially evicted on exit.
+try:
+    import torch  # noqa: F401
+except ImportError:
+    pass
+
+with patch.dict('sys.modules', {'cv2': MagicMock(), 'ultralytics': None, 'ultralytics.utils': None, 'insightface': None, 'clip': None}):
     detector_module = importlib.import_module('src.detector')
     tracker_module = importlib.import_module('src.tracker')
-    import src.main as main_module
+
+import sys as _sys
+_sys.modules.setdefault('src.detector', detector_module)
+_sys.modules.setdefault('src.tracker', tracker_module)
+
+with patch.object(detector_module.Detector, 'load_model', return_value=None):
+    import src.face_engine as face_mod
+    import src.clip_engine as clip_mod
+    with patch.object(face_mod, 'INSIGHTFACE_AVAILABLE', False), \
+         patch.object(clip_mod.CLIPSearchEngine, '_load_model', return_value=None):
+        import src.main as main_module
+    main_module.detector._loaded = False
+    main_module.face_engine.app = None
+    main_module.clip_search._loaded = False
 
 
 class MultiCameraInferenceTests(unittest.TestCase):

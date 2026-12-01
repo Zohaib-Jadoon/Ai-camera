@@ -1,46 +1,120 @@
 """Optional gun/blade specialist; detections still require the normal evidence gate."""
+import builtins
 import hashlib
+import hmac
 import importlib
 import math
+import re
 from pathlib import Path
 import threading
 
-from .weapon_verification import LOOKALIKE_LABELS, crop_evidence
+from .weapon_verification import LOOKALIKE_LABELS, _is_lookalike, crop_evidence
+
+_SHA256_HEX_RE = re.compile(r'^[0-9a-f]{64}$')
+_TRUSTED_NN_PREFIXES = ('torch.nn.modules.', 'ultralytics.nn.modules.', 'ultralytics.nn.tasks.')
+
+
+def compute_file_sha256(path: Path | str) -> str:
+    """Stream-hash a checkpoint file using SHA-256."""
+    digest = hashlib.sha256()
+    with open(Path(path), 'rb') as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_checkpoint_sha256(path: Path | str, expected_sha256: str | None) -> str:
+    """Verify a checkpoint's SHA-256 digest against an expected 64-char hex string."""
+    if not isinstance(expected_sha256, str) or not _SHA256_HEX_RE.fullmatch(expected_sha256.strip().lower()):
+        raise ValueError('A pinned 64-character SHA256 is required for checkpoint verification')
+    actual = compute_file_sha256(path)
+    if not hmac.compare_digest(actual, expected_sha256.strip().lower()):
+        raise ValueError('Checkpoint weight checksum mismatch')
+    return actual
+
+
+def _is_trusted_nn_module(module: str) -> bool:
+    """Allow installed torch/ultralytics neural-network modules with strict prefix boundaries."""
+    return module == 'ultralytics.nn.tasks' or module.startswith(_TRUSTED_NN_PREFIXES)
+
+
+def collect_safe_globals(model_path: Path | str, torch_mod) -> list:
+    """Inspect pickle globals in a checkpoint and return only explicitly trusted classes."""
+    allowed = []
+    for name in torch_mod.serialization.get_unsafe_globals_in_checkpoint(model_path):
+        if '.' not in name:
+            raise ValueError(f'Untrusted checkpoint global: {name}')
+        module, attr = name.rsplit('.', 1)
+        if module == 'builtins' and attr in {'set', 'slice'}:
+            obj = getattr(builtins, attr)
+        elif _is_trusted_nn_module(module):
+            obj = getattr(importlib.import_module(module), attr)
+            if not isinstance(obj, type) or not issubclass(obj, torch_mod.nn.Module):
+                raise ValueError(f'Untrusted checkpoint class: {name}')
+        else:
+            raise ValueError(f'Untrusted checkpoint global: {name}')
+        allowed.append(obj)
+    return allowed
+
+
+def load_safe_yolo_checkpoint(
+    path: Path | str,
+    expected_sha256: str | None = None,
+    *,
+    require_sha256: bool = False,
+    allowed_labels=None,
+    yolo_cls=None,
+    yolo_world_cls=None,
+):
+    """Load a YOLO checkpoint with weights_only=True, strict safe globals, and optional SHA-256 verification."""
+    if require_sha256 or expected_sha256 is not None:
+        if not isinstance(expected_sha256, str) or not _SHA256_HEX_RE.fullmatch(expected_sha256.strip().lower()):
+            raise ValueError('A pinned 64-character SHA256 is required for checkpoint verification')
+    model_path = Path(path)
+    if not model_path.is_file():
+        raise FileNotFoundError(f'Checkpoint file not found: {model_path}')
+    if require_sha256 or expected_sha256 is not None:
+        verify_checkpoint_sha256(model_path, expected_sha256)
+    import torch
+    if yolo_cls is None or yolo_world_cls is None:
+        from ultralytics import YOLO as _YOLO
+        yolo_cls = yolo_cls or _YOLO
+        if yolo_world_cls is None:
+            try:
+                from ultralytics import YOLOWorld as _YOLOWorld
+                yolo_world_cls = _YOLOWorld
+            except ImportError:
+                yolo_world_cls = yolo_cls
+
+    allowed = collect_safe_globals(model_path, torch)
+    with torch.serialization.safe_globals(allowed):
+        checkpoint = torch.load(model_path, map_location='cpu', weights_only=True)
+    if not isinstance(checkpoint, dict):
+        raise ValueError('Checkpoint must be a serialized dict')
+    network = checkpoint['ema'] if checkpoint.get('ema') is not None else checkpoint.get('model')
+    if not isinstance(network, torch.nn.Module):
+        raise ValueError('Checkpoint has no neural network')
+    names = getattr(network, 'names', None)
+    if allowed_labels is not None:
+        labels = set(names.values() if isinstance(names, dict) else (names or ()))
+        if not labels or not labels <= set(allowed_labels):
+            raise ValueError('Specialist must use explicitly allowed classes')
+    if hasattr(network, 'set_classes') or 'world' in model_path.name.lower():
+        model = yolo_world_cls('yolov8s-worldv2.yaml')
+    else:
+        model = yolo_cls('yolov8n.yaml')
+    model.model, model.task = network.float().eval(), 'detect'
+    return model
 
 
 def load_restricted_model(path, expected_sha256, *, allowed_labels=frozenset({'gun', 'knife'})):
     """Load pinned weights using only trusted installed neural-network classes."""
-    if not expected_sha256 or len(expected_sha256) != 64:
-        raise ValueError('A pinned SHA256 is required for weapon specialist weights')
-    model_path = Path(path)
-    if hashlib.sha256(model_path.read_bytes()).hexdigest() != expected_sha256.lower():
-        raise ValueError('Weapon specialist weight checksum mismatch')
-    import torch
-    from ultralytics import YOLO
-    allowed = []
-    for name in torch.serialization.get_unsafe_globals_in_checkpoint(model_path):
-        module, attr = name.rsplit('.', 1)
-        if module == 'builtins' and attr in {'set', 'slice'}:
-            obj = getattr(importlib.import_module(module), attr)
-        elif module.startswith(('torch.nn.modules.', 'ultralytics.nn.modules.', 'ultralytics.nn.tasks')):
-            obj = getattr(importlib.import_module(module), attr)
-            if not isinstance(obj, type) or not issubclass(obj, torch.nn.Module):
-                raise ValueError('Untrusted checkpoint class')
-        else:
-            raise ValueError('Untrusted checkpoint global')
-        allowed.append(obj)
-    with torch.serialization.safe_globals(allowed):
-        checkpoint = torch.load(model_path, map_location='cpu', weights_only=True)
-    network = checkpoint['ema'] if checkpoint.get('ema') is not None else checkpoint['model']
-    if not isinstance(network, torch.nn.Module):
-        raise ValueError('Checkpoint has no neural network')
-    names = network.names
-    labels = set(names.values() if isinstance(names, dict) else names)
-    if not labels or not labels <= allowed_labels:
-        raise ValueError('Specialist must use explicitly allowed classes')
-    model = YOLO('yolov8n.yaml')
-    model.model, model.task = network.float().eval(), 'detect'
-    return model
+    return load_safe_yolo_checkpoint(
+        path,
+        expected_sha256,
+        require_sha256=True,
+        allowed_labels=allowed_labels,
+    )
 
 
 class WeaponSpecialist:
@@ -80,10 +154,13 @@ class WeaponSpecialist:
             return {'accepted': False}
         crop = frame[top:bottom, left:right]
         specialized = self.detect(crop)
-        general = general_detector.detect(crop)
+        if getattr(general_detector, '_supports_low_lookalikes', False) is True:
+            general = general_detector.detect(crop, include_low_lookalikes=True)
+        else:
+            general = general_detector.detect(crop)
         if general_detector.last_error:
             return {'accepted': False}
-        negatives = [d for d in general if d.get('object_type') in LOOKALIKE_LABELS]
+        negatives = [d for d in general if _is_lookalike(d)]
         local = {**candidate, 'box': [x1-left, y1-top, x2-left, y2-top]}
         proof = crop_evidence(local, specialized + negatives)
         if proof['accepted']:
