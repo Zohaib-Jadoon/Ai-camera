@@ -2,18 +2,28 @@
 
 import { useEffect } from 'react';
 import { useAuthStore } from '../store/auth-store';
+import { syncAuthCookie } from '../lib/route-auth';
 
-/** Keep in-memory authentication consistent with rotation/logout in other tabs. */
-export default function SessionSync() {
+export function SessionSync() {
   useEffect(() => {
-    const sync = (event: StorageEvent) => {
-      if (event.key === 'auth-storage' || event.key === null) {
-        if (!localStorage.getItem('auth-storage')) useAuthStore.getState().logout();
-        else void useAuthStore.persist.rehydrate();
-      }
+    syncAuthCookie(useAuthStore.getState().token);
+
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== 'auth-storage') return;
+      Promise.resolve(useAuthStore.persist.rehydrate())
+        .then(() => {
+          syncAuthCookie(useAuthStore.getState().token);
+        })
+        .catch(() => {
+          syncAuthCookie(useAuthStore.getState().token);
+        });
     };
-    window.addEventListener('storage', sync);
-    return () => window.removeEventListener('storage', sync);
+
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
   }, []);
+
   return null;
 }
+
+export default SessionSync;

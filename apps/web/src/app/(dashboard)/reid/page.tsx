@@ -1,19 +1,9 @@
 'use client';
 
-import { useEffect, useState, useRef, useCallback } from 'react';
-import { io, Socket } from 'socket.io-client';
-import { Fingerprint, Search, Clock, Camera, ArrowRight, UserCircle } from 'lucide-react';
-
-const WS_URL = process.env.NEXT_PUBLIC_WS_URL || 'http://localhost:3001';
-
-function getToken(): string | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const raw = localStorage.getItem('auth-storage');
-    if (!raw) return null;
-    return JSON.parse(raw)?.state?.token ?? null;
-  } catch { return null; }
-}
+import { useEffect, useState, useRef } from 'react';
+import type { Socket } from 'socket.io-client';
+import { Fingerprint, Search, Camera, ArrowRight, UserCircle } from 'lucide-react';
+import { getSocket } from '@/lib/socket';
 
 interface ReIDMatch {
   id: string;
@@ -32,6 +22,26 @@ interface SearchResult {
   detections: string[];
 }
 
+interface ReidMatchPayload {
+  global_id?: string;
+  camera_id?: string;
+  matched_camera?: string;
+  similarity?: number;
+  sighting_count?: number;
+  timestamp?: string;
+}
+
+interface SearchVideoResultPayload {
+  error?: string;
+  results?: SearchResult[];
+}
+
+function formatTimestamp(ts: string, timeOnly = false): string {
+  const date = new Date(ts);
+  if (Number.isNaN(date.getTime())) return '—';
+  return timeOnly ? date.toLocaleTimeString() : date.toLocaleString();
+}
+
 export default function ReIDPage() {
   const [matches, setMatches] = useState<ReIDMatch[]>([]);
   const [query, setQuery] = useState('');
@@ -41,27 +51,23 @@ export default function ReIDPage() {
   const socketRef = useRef<Socket | null>(null);
 
   useEffect(() => {
-    const token = getToken();
-    const socket = io(WS_URL, {
-      transports: ['websocket', 'polling'],
-      auth: token ? { token } : undefined,
-    });
+    const socket = getSocket();
     socketRef.current = socket;
 
-    socket.on('reid_match', (payload: any) => {
+    const onReidMatch = (payload: ReidMatchPayload) => {
       const match: ReIDMatch = {
         id: `reid-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         global_id: payload.global_id || '',
         camera_id: payload.camera_id || '',
         matched_camera: payload.matched_camera || '',
-        similarity: payload.similarity || 0,
+        similarity: typeof payload.similarity === 'number' && Number.isFinite(payload.similarity) ? payload.similarity : 0,
         sighting_count: payload.sighting_count || 0,
         timestamp: payload.timestamp || new Date().toISOString(),
       };
-      setMatches(prev => [match, ...prev].slice(0, 50));
-    });
+      setMatches((prev) => [match, ...prev].slice(0, 50));
+    };
 
-    socket.on('search_video_result', (payload: any) => {
+    const onSearchResult = (payload: SearchVideoResultPayload) => {
       setSearching(false);
       if (payload.error) {
         setSearchError(payload.error);
@@ -70,9 +76,16 @@ export default function ReIDPage() {
         setSearchResults(payload.results || []);
         setSearchError('');
       }
-    });
+    };
 
-    return () => { socket.disconnect(); socketRef.current = null; };
+    socket.on('reid_match', onReidMatch);
+    socket.on('search_video_result', onSearchResult);
+
+    return () => {
+      socket.off('reid_match', onReidMatch);
+      socket.off('search_video_result', onSearchResult);
+      socketRef.current = null;
+    };
   }, []);
 
   const handleSearch = () => {
@@ -83,7 +96,6 @@ export default function ReIDPage() {
     socketRef.current.emit('search_video', { query: query.trim() });
   };
 
-  // Group ReID matches by global_id for timeline
   const timelines = matches.reduce<Record<string, ReIDMatch[]>>((acc, m) => {
     if (!acc[m.global_id]) acc[m.global_id] = [];
     acc[m.global_id].push(m);
@@ -93,11 +105,10 @@ export default function ReIDPage() {
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-2xl font-bold text-white">Person Re-ID & Video Search</h1>
+        <h1 className="text-2xl font-bold text-white">Person Re-ID &amp; Video Search</h1>
         <p className="text-sm text-slate-400 mt-1">Cross-camera person tracking, timeline visualization, and natural language video search</p>
       </div>
 
-      {/* NLP Video Search */}
       <div className="bg-slate-900/50 border border-slate-800/60 rounded-xl p-5">
         <h2 className="text-base font-semibold text-white flex items-center gap-2 mb-4">
           <Search className="w-4 h-4 text-purple-400" />
@@ -143,7 +154,7 @@ export default function ReIDPage() {
                   </div>
                   <div className="flex-1">
                     <p className="text-sm text-white">Camera {r.camera_id.slice(0, 8)}</p>
-                    <p className="text-xs text-slate-500">{new Date(r.timestamp).toLocaleString()} · Relevance: {(r.score * 100).toFixed(0)}%</p>
+                    <p className="text-xs text-slate-500">{formatTimestamp(r.timestamp)} · Relevance: {((r.score ?? 0) * 100).toFixed(0)}%</p>
                   </div>
                   <span className="text-xs text-slate-600">{r.detections?.join(', ')}</span>
                 </div>
@@ -153,7 +164,6 @@ export default function ReIDPage() {
         )}
       </div>
 
-      {/* ReID Timeline */}
       <div className="bg-slate-900/50 border border-slate-800/60 rounded-xl overflow-hidden">
         <div className="px-5 py-4 border-b border-slate-800/60 flex items-center justify-between">
           <h2 className="text-base font-semibold text-white flex items-center gap-2">
@@ -183,15 +193,14 @@ export default function ReIDPage() {
                   </div>
                 </div>
 
-                {/* Horizontal timeline */}
                 <div className="flex items-center gap-1 overflow-x-auto pb-2 pl-12">
                   {sightings.map((s, i) => (
                     <div key={s.id} className="flex items-center gap-1 flex-shrink-0">
                       <div className="flex flex-col items-center">
                         <div className="px-3 py-1.5 bg-slate-800/60 border border-slate-700/40 rounded-lg text-center">
                           <p className="text-[10px] text-purple-400 font-medium">Cam {s.camera_id.slice(0, 6)}</p>
-                          <p className="text-[10px] text-slate-500">{new Date(s.timestamp).toLocaleTimeString()}</p>
-                          <p className="text-[9px] text-slate-600">{(s.similarity * 100).toFixed(0)}% match</p>
+                          <p className="text-[10px] text-slate-500">{formatTimestamp(s.timestamp, true)}</p>
+                          <p className="text-[9px] text-slate-600">{((s.similarity ?? 0) * 100).toFixed(0)}% match</p>
                         </div>
                       </div>
                       {i < sightings.length - 1 && (

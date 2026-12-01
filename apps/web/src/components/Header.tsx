@@ -4,10 +4,12 @@ import { Search, RefreshCw, Wifi, Menu, X, Shield, LogOut } from 'lucide-react';
 import { useState, useEffect, useRef } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
-import { navItems } from './Sidebar';
+import { navItems, canSee } from './Sidebar';
 import { cn } from '@/lib/utils';
-import { useAuthStore } from '@/store/auth-store';
+import { useAuthStore, type UserRole } from '@/store/auth-store';
 import { useCameras, useAlerts, useDetections } from '@/hooks/use-api';
+import { usePeopleQuery } from '@/hooks/use-people-operations';
+import { performLogout } from '@/lib/auth-logout';
 import NotificationBell from '@/components/notification-bell';
 import { AlertSoundToggle } from '@/components/alert-sound';
 
@@ -25,7 +27,12 @@ export default function Header() {
   const { data: detections = [] } = useDetections(50);
 
   const user = useAuthStore((s) => s.user);
-  const logout = useAuthStore((s) => s.logout);
+  const engineHealth = usePeopleQuery<{ status: string }>('/system/ai-status', !!user, 15000);
+  const aiStatus = engineHealth.isError ? 'UNKNOWN' : (engineHealth.data?.status ?? 'UNKNOWN');
+  const onlineCameras = cameras.filter((c) => c.status === 'ONLINE').length;
+  const systemsHealthy = aiStatus === 'READY' && (cameras.length === 0 || onlineCameras === cameras.length);
+  const userRole: UserRole = (user?.role as UserRole) ?? 'VIEWER';
+  const visibleMobileItems = navItems.filter((item) => canSee(item.minRole, userRole));
 
   useEffect(() => {
     const update = () => {
@@ -46,12 +53,8 @@ export default function Header() {
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  const handleLogout = () => {
-    logout();
-    if (typeof window !== 'undefined') {
-      localStorage.removeItem('auth-storage');
-      document.cookie = 'auth-token=; path=/; max-age=0';
-    }
+  const handleLogout = async () => {
+    await performLogout();
     router.push('/login');
   };
 
@@ -120,8 +123,10 @@ export default function Header() {
 
       <div className="flex items-center gap-3 ml-auto">
         <div className="hidden md:flex items-center gap-2 text-xs text-slate-500">
-          <Wifi className="w-3.5 h-3.5 text-emerald-500" />
-          <span>All systems online</span>
+          <Wifi className={cn('w-3.5 h-3.5', systemsHealthy ? 'text-emerald-500' : 'text-amber-400')} />
+          <span className={cn('text-[11px] font-medium', systemsHealthy ? 'text-emerald-400' : 'text-amber-400')}>
+            {cameras.length === 0 ? `AI ${aiStatus}` : `${onlineCameras}/${cameras.length} cams · AI ${aiStatus}`}
+          </span>
           <span className="mx-1 text-slate-700">·</span>
           <RefreshCw className="w-3 h-3 text-slate-600" />
           <span className="font-mono text-slate-600">{time}</span>
@@ -167,7 +172,7 @@ export default function Header() {
             </div>
 
             <nav className="flex flex-col gap-1 overflow-y-auto">
-              {navItems.map((item) => {
+              {visibleMobileItems.map((item) => {
                 const isActive = pathname === item.href || (item.href !== '/' && pathname.startsWith(item.href));
                 const Icon = item.icon as React.ComponentType<{ className?: string }>;
                 return (

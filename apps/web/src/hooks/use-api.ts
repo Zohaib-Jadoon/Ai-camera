@@ -1,6 +1,15 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { api } from '@/lib/api';
+import type { AuthUser } from '@/store/auth-store';
 import { settingsFromApi, settingsToApi, type SettingsResponse } from '@/lib/settings-contract';
+import type { AlertRuleApiPayload, AlertRuleScheduleDto } from '@/lib/alert-rule-contract';
+
+export interface ZonePolygonPoint {
+  x: number;
+  y: number;
+}
+
+export type ZonePolygonPoints = ZonePolygonPoint[] | number[][];
 
 export interface Camera {
   id: string;
@@ -9,9 +18,10 @@ export interface Camera {
   status: string;
   location?: string;
   sop_name?: string;
+  group_id?: string | null;
   snapshot_url?: string;
   last_seen?: string;
-  zones?: any[];
+  zones?: Zone[];
   createdAt?: string;
   updatedAt?: string;
 }
@@ -59,7 +69,7 @@ export interface Person {
 export interface Zone {
   id: string;
   camera_id: string;
-  polygon_points: any;
+  polygon_points: ZonePolygonPoints;
   rule_type: string;
   name?: string;
   camera?: Camera;
@@ -248,7 +258,7 @@ export function useZones() {
 export function useCreateZone() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (payload: { camera_id: string; polygon_points: any; rule_type: string; name?: string }) => {
+    mutationFn: async (payload: { camera_id: string; polygon_points: ZonePolygonPoints; rule_type: string; name?: string }) => {
       const { data } = await api.post<Zone>('/zones', payload);
       return data;
     },
@@ -259,7 +269,7 @@ export function useCreateZone() {
 export function useUpdateZone() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async ({ id, ...payload }: { id: string; polygon_points?: any; rule_type?: string; name?: string }) => {
+    mutationFn: async ({ id, ...payload }: { id: string; polygon_points?: ZonePolygonPoints; rule_type?: string; name?: string }) => {
       const { data } = await api.patch<Zone>(`/zones/${id}`, payload);
       return data;
     },
@@ -410,7 +420,7 @@ export interface AppSettings {
   aiEngineUrl?: string;
   cacheUrl?: string;
   snapshotVolume?: string;
-  [key: string]: any;
+  [key: string]: unknown;
 }
 
 export function useSettings() {
@@ -439,7 +449,7 @@ export function useUpdateSettings() {
 export function useAuthLogin() {
   return useMutation({
     mutationFn: async (payload: { email: string; password: string }) => {
-      const { data } = await api.post<{ access_token: string; user: User }>('/auth/login', payload);
+      const { data } = await api.post<{ access_token: string; refresh_token?: string; user: AuthUser }>('/auth/login', payload);
       return data;
     },
   });
@@ -448,7 +458,7 @@ export function useAuthLogin() {
 export function useAuthRegister() {
   return useMutation({
     mutationFn: async (payload: { name: string; email: string; password: string }) => {
-      const { data } = await api.post<{ access_token: string; user: User }>('/auth/register', payload);
+      const { data } = await api.post<{ access_token?: string; refresh_token?: string; user: AuthUser }>('/auth/register', payload);
       return data;
     },
   });
@@ -480,17 +490,16 @@ export const useStats = useAnalyticsSummary;
 export interface AlertRule {
   id: string;
   name: string;
-  camera_id?: string;
+  camera_id?: string | null;
+  zone_id?: string | null;
   camera?: { name: string };
-  object_type?: string;
+  object_type?: string | null;
   alert_type: string;
-  severity: string;
+  severity: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
   schedule_mode: 'ALWAYS' | 'SCHEDULED';
-  cooldown_seconds: number;
-  actions: string[];
-  schedule_days?: string[];
-  schedule_start_time?: string;
-  schedule_end_time?: string;
+  cooldown_sec: number;
+  actions: Record<string, boolean>;
+  schedules?: AlertRuleScheduleDto[];
   enabled: boolean;
   createdAt?: string;
   updatedAt?: string;
@@ -509,7 +518,7 @@ export function useAlertRules() {
 export function useCreateAlertRule() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (payload: Partial<AlertRule>) => {
+    mutationFn: async (payload: AlertRuleApiPayload) => {
       const { data } = await api.post<AlertRule>('/alert-rules', payload);
       return data;
     },
@@ -520,7 +529,7 @@ export function useCreateAlertRule() {
 export function useUpdateAlertRule() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async ({ id, ...payload }: Partial<AlertRule> & { id: string }) => {
+    mutationFn: async ({ id, ...payload }: Partial<AlertRuleApiPayload> & { id: string }) => {
       const { data } = await api.patch<AlertRule>(`/alert-rules/${id}`, payload);
       return data;
     },
@@ -549,6 +558,12 @@ export interface CameraGroup {
   updatedAt?: string;
 }
 
+export interface CameraGroupPayload {
+  name: string;
+  location?: string;
+  cameraIds?: string[];
+}
+
 export function useCameraGroups() {
   return useQuery({
     queryKey: ['camera-groups'],
@@ -562,7 +577,7 @@ export function useCameraGroups() {
 export function useCreateCameraGroup() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (payload: Partial<CameraGroup>) => {
+    mutationFn: async (payload: CameraGroupPayload) => {
       const { data } = await api.post<CameraGroup>('/camera-groups', payload);
       return data;
     },
@@ -573,7 +588,7 @@ export function useCreateCameraGroup() {
 export function useUpdateCameraGroup() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async ({ id, ...payload }: Partial<CameraGroup> & { id: string }) => {
+    mutationFn: async ({ id, ...payload }: Partial<CameraGroupPayload> & { id: string }) => {
       const { data } = await api.patch<CameraGroup>(`/camera-groups/${id}`, payload);
       return data;
     },
@@ -598,7 +613,10 @@ export interface WebhookConfig {
   name: string;
   url: string;
   events: string[];
+  has_secret?: boolean;
+  secret_masked?: string | null;
   secret?: string;
+  headers?: Record<string, string>;
   enabled: boolean;
   createdAt?: string;
   updatedAt?: string;
@@ -649,7 +667,7 @@ export function useDeleteWebhook() {
 export function useTestWebhook() {
   return useMutation({
     mutationFn: async (id: string) => {
-      const { data } = await api.post(`/webhooks/${id}/test`);
+      const { data } = await api.post<{ success: boolean; status?: number; error?: string }>(`/webhooks/${id}/test`);
       return data;
     },
   });
@@ -660,7 +678,7 @@ export function useTestWebhook() {
 export interface EscalationStep {
   step_number: number;
   delay_min: number;
-  channel: 'email' | 'sms' | 'webhook' | 'push';
+  channel: 'email' | 'webhook';
   target: string;
 }
 

@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { useState } from 'react';
 import { Shield, Eye, EyeOff, ArrowRight, Lock, Mail, User, AlertCircle, RefreshCw } from 'lucide-react';
 import { useAuthRegister } from '@/hooks/use-api';
+import { getApiErrorMessage } from '@/lib/ui-action';
 import { useRouter } from 'next/navigation';
 import BackgroundParticles from '@/components/BackgroundParticles';
 
@@ -25,8 +26,8 @@ export default function Register() {
       await registerMutation.mutateAsync({ name, email, password });
       setSuccess(true);
       setTimeout(() => router.push('/login'), 2000);
-    } catch (err: any) {
-      setError(err.response?.data?.message || 'Registration failed');
+    } catch (err: unknown) {
+      setError(getApiErrorMessage(err, 'Registration failed'));
     }
   };
 
@@ -98,6 +99,8 @@ export default function Register() {
                 <input
                   type={showPass ? 'text' : 'password'}
                   required
+                  minLength={8}
+                  maxLength={72}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="••••••••"

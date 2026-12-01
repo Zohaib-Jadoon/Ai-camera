@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { useState } from 'react';
 import { Shield, ArrowLeft, Mail, AlertCircle, CheckCircle2, RefreshCw } from 'lucide-react';
 import { useAuthForgotPassword } from '@/hooks/use-api';
+import { getApiErrorMessage } from '@/lib/ui-action';
 import BackgroundParticles from '@/components/BackgroundParticles';
 
 export default function ForgotPassword() {
@@ -19,8 +20,8 @@ export default function ForgotPassword() {
     try {
       await forgotMutation.mutateAsync({ email });
       setSuccess(true);
-    } catch (err: any) {
-      setError(err.response?.data?.message || 'Password reset request failed');
+    } catch (err: unknown) {
+      setError(getApiErrorMessage(err, 'Password reset request failed'));
     }
   };
 
@@ -54,7 +55,7 @@ export default function ForgotPassword() {
               </div>
               <h3 className="text-base font-bold font-mono-data lowercase">check your email</h3>
               <p className="text-xs text-slate-400 leading-relaxed max-w-xs">
-                We've sent a password reset link to <strong className="text-slate-300 font-mono-data">{email}</strong> if it is registered in our network.
+                We&apos;ve sent a password reset link to <strong className="text-slate-300 font-mono-data">{email}</strong> if it is registered in our network.
               </p>
               <Link href="/login" className="mt-2 text-xs text-[#7eb8f7] hover:underline font-mono-data">
                 Return to Login

@@ -1,16 +1,15 @@
 'use client';
-import { runUiAction } from '@/lib/ui-action';
 
-import { useState } from 'react';
-import { Plus, Edit, Trash2, Loader2, Clock, Mail, MessageSquare, Webhook, Bell, X } from 'lucide-react';
-import { cn } from '@/lib/utils';
+import { useState, type ElementType } from 'react';
+import { Plus, Edit, Trash2, Loader2, Clock, Mail, Webhook, X } from 'lucide-react';
+import { runUiAction } from '@/lib/ui-action';
 import {
   useEscalationPolicies,
   useCreateEscalationPolicy,
   useUpdateEscalationPolicy,
   useDeleteEscalationPolicy,
-  EscalationPolicy,
-  EscalationStep,
+  type EscalationPolicy,
+  type EscalationStep,
 } from '@/hooks/use-api';
 import {
   Dialog,
@@ -20,8 +19,11 @@ import {
   DialogFooter,
 } from '@/components/ui/dialog';
 
-const severityOptions = ['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'];
-const channelIcons: Record<string, any> = { email: Mail, sms: MessageSquare, webhook: Webhook, push: Bell };
+const severityOptions = ['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'] as const;
+const channelIcons: Record<EscalationStep['channel'], ElementType> = {
+  email: Mail,
+  webhook: Webhook,
+};
 
 export default function EscalationPage() {
   const { data: policies = [], isLoading } = useEscalationPolicies();
@@ -34,9 +36,9 @@ export default function EscalationPage() {
   const [form, setForm] = useState({
     name: '',
     alert_type: '',
-    min_severity: 'MEDIUM' as string,
+    min_severity: 'MEDIUM',
     enabled: true,
-    steps: [] as Array<{ step_number: number; delay_min: number; channel: string; target: string }>,
+    steps: [] as EscalationStep[],
   });
 
   const openCreate = () => {
@@ -52,7 +54,11 @@ export default function EscalationPage() {
       alert_type: policy.alert_type || '',
       min_severity: policy.min_severity,
       enabled: policy.enabled,
-      steps: policy.steps?.map((s) => ({ ...s })) || [],
+      steps:
+        policy.steps?.map((s) => ({
+          ...s,
+          channel: s.channel === 'webhook' ? 'webhook' : 'email',
+        })) || [],
     });
     setShowModal(true);
   };
@@ -66,7 +72,11 @@ export default function EscalationPage() {
   const handleSave = async () => {
     const payload = {
       ...form,
-      steps: form.steps.map((s, i) => ({ ...s, step_number: i + 1, channel: s.channel as EscalationStep['channel'] })),
+      steps: form.steps.map((s, i) => ({
+        ...s,
+        step_number: i + 1,
+        channel: s.channel,
+      })),
     };
     if (editingId) {
       await updatePolicy.mutateAsync({ id: editingId, ...payload });
@@ -90,10 +100,13 @@ export default function EscalationPage() {
     }));
   };
 
-  const updateStep = (idx: number, field: string, value: any) => {
+  const updateStep = (
+    idx: number,
+    patch: Partial<Pick<EscalationStep, 'delay_min' | 'channel' | 'target'>>,
+  ) => {
     setForm((prev) => ({
       ...prev,
-      steps: prev.steps.map((s, i) => (i === idx ? { ...s, [field]: value } : s)),
+      steps: prev.steps.map((s, i) => (i === idx ? { ...s, ...patch } : s)),
     }));
   };
 
@@ -229,6 +242,7 @@ export default function EscalationPage() {
               <div className="flex items-center justify-between">
                 <label className="text-xs text-slate-400">Escalation Steps</label>
                 <button
+                  type="button"
                   onClick={addStep}
                   className="flex items-center gap-1 text-[10px] text-blue-400 hover:text-blue-300 transition-colors"
                 >
@@ -242,8 +256,9 @@ export default function EscalationPage() {
                     <label className="block text-[10px] text-slate-500 mb-1">Delay (min)</label>
                     <input
                       type="number"
+                      min={1}
                       value={step.delay_min}
-                      onChange={(e) => updateStep(idx, 'delay_min', Number(e.target.value))}
+                      onChange={(e) => updateStep(idx, { delay_min: Number(e.target.value) })}
                       className="w-full bg-slate-900/60 border border-slate-700/60 rounded px-2 py-1 text-[10px] text-white focus:outline-none focus:border-blue-500/50"
                     />
                   </div>
@@ -251,10 +266,10 @@ export default function EscalationPage() {
                     <label className="block text-[10px] text-slate-500 mb-1">Channel</label>
                     <select
                       value={step.channel}
-                      onChange={(e) => updateStep(idx, 'channel', e.target.value)}
+                      onChange={(e) => updateStep(idx, { channel: e.target.value as EscalationStep['channel'] })}
                       className="w-full bg-slate-900/60 border border-slate-700/60 rounded px-2 py-1 text-[10px] text-white focus:outline-none focus:border-blue-500/50"
                     >
-                      {Object.keys(channelIcons).map((c) => (
+                      {(Object.keys(channelIcons) as Array<EscalationStep['channel']>).map((c) => (
                         <option key={c} value={c}>{c}</option>
                       ))}
                     </select>
@@ -263,12 +278,13 @@ export default function EscalationPage() {
                     <label className="block text-[10px] text-slate-500 mb-1">Target</label>
                     <input
                       value={step.target}
-                      onChange={(e) => updateStep(idx, 'target', e.target.value)}
+                      onChange={(e) => updateStep(idx, { target: e.target.value })}
                       className="w-full bg-slate-900/60 border border-slate-700/60 rounded px-2 py-1 text-[10px] text-white focus:outline-none focus:border-blue-500/50"
-                      placeholder="email / phone / URL"
+                      placeholder={step.channel === 'webhook' ? 'https://...' : 'operator@company.com'}
                     />
                   </div>
                   <button
+                    type="button"
                     onClick={() => removeStep(idx)}
                     className="p-1 rounded hover:bg-slate-800 text-slate-500 hover:text-red-400"
                   >
@@ -284,7 +300,7 @@ export default function EscalationPage() {
             </button>
             <button
               onClick={() => runUiAction(handleSave)}
-              disabled={createPolicy.isPending || updatePolicy.isPending}
+              disabled={createPolicy.isPending || updatePolicy.isPending || !form.name.trim()}
               className="flex items-center gap-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-medium px-4 py-2 rounded-lg transition-colors"
             >
               {(createPolicy.isPending || updatePolicy.isPending) && <Loader2 className="w-3 h-3 animate-spin" />}

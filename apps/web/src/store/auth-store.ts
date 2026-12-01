@@ -2,6 +2,7 @@
 
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
+import { syncAuthCookie } from '../lib/route-auth';
 
 export type UserRole = 'ADMIN' | 'SECURITY_OPERATOR' | 'VIEWER';
 
@@ -33,23 +34,23 @@ export const useAuthStore = create<AuthState>()(
 
       setAuth: (user, token, refreshToken) => {
         set({ user, token, refreshToken: refreshToken ?? null });
-        // Set cookie so the Next.js middleware allows access to dashboard routes
-        if (typeof document !== 'undefined') {
-          document.cookie = `auth-token=${token}; path=/; max-age=86400; SameSite=Lax`;
-        }
+        syncAuthCookie(token);
       },
 
       logout: () => {
         set({ user: null, token: null, refreshToken: null });
-        if (typeof document !== 'undefined') {
-          document.cookie = 'auth-token=; path=/; max-age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT';
-        }
+        syncAuthCookie(null);
       },
 
       isAdmin: () => get().user?.role === 'ADMIN',
       isOperator: () =>
         get().user?.role === 'ADMIN' || get().user?.role === 'SECURITY_OPERATOR',
     }),
-    { name: 'auth-storage' }
-  )
+    {
+      name: 'auth-storage',
+      onRehydrateStorage: () => (state) => {
+        syncAuthCookie(state?.token ?? null);
+      },
+    },
+  ),
 );

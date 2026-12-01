@@ -1,10 +1,19 @@
 'use client';
-import { runUiAction } from '@/lib/ui-action';
 
 import { useState } from 'react';
-import { Plus, Search, Wifi, WifiOff, MapPin, Edit, Trash2, TestTube, Camera, Loader2, X, Upload, CheckCircle, AlertCircle } from 'lucide-react';
+import { Plus, Search, WifiOff, MapPin, Edit, Trash2, TestTube, Camera, Loader2, Upload, CheckCircle, AlertCircle } from 'lucide-react';
 import { cn } from '@/lib/utils';
-import { useCameras, useCreateCamera, useUpdateCamera, useDeleteCamera, useBulkImportCameras, Camera as CameraType } from '@/hooks/use-api';
+import { runUiAction, getApiErrorMessage } from '@/lib/ui-action';
+import { parseCsvRecords } from '@/lib/csv-import';
+import {
+  useCameras,
+  useCreateCamera,
+  useUpdateCamera,
+  useDeleteCamera,
+  useBulkImportCameras,
+  useCameraGroups,
+  type Camera as CameraType,
+} from '@/hooks/use-api';
 import {
   Dialog,
   DialogContent,
@@ -23,8 +32,17 @@ const SOP_OPTIONS = [
   { value: 'vehicle_counting', label: 'Vehicle Counting' },
 ];
 
+type CreateFieldKey = 'name' | 'rtsp_url' | 'location';
+
+const CREATE_FIELDS: ReadonlyArray<{ key: CreateFieldKey; label: string; placeholder: string }> = [
+  { key: 'name', label: 'Camera Name', placeholder: 'Main Entrance' },
+  { key: 'rtsp_url', label: 'RTSP URL', placeholder: 'rtsp://192.168.1.100:554/stream' },
+  { key: 'location', label: 'Location', placeholder: 'Building A' },
+];
+
 export default function CamerasPage() {
   const { data: cameras = [], isLoading } = useCameras();
+  const { data: cameraGroups = [] } = useCameraGroups();
   const createCamera = useCreateCamera();
   const updateCamera = useUpdateCamera();
   const deleteCamera = useDeleteCamera();
@@ -35,10 +53,9 @@ export default function CamerasPage() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [group, setGroup] = useState('All');
 
-  const [form, setForm] = useState({ name: '', rtsp_url: '', location: '', group: '', sop_name: 'general_detection' });
+  const [form, setForm] = useState({ name: '', rtsp_url: '', location: '', group_id: '', sop_name: 'general_detection' });
   const [editForm, setEditForm] = useState({ name: '', rtsp_url: '', location: '', sop_name: 'general_detection' });
 
-  // Bulk import state
   const [showImport, setShowImport] = useState(false);
   const [csvRows, setCsvRows] = useState<Record<string, string>[]>([]);
   const [importError, setImportError] = useState('');
@@ -48,7 +65,7 @@ export default function CamerasPage() {
   const filtered = cameras.filter(
     (c) =>
       (group === 'All' || c.location === group) &&
-      c.name.toLowerCase().includes(search.toLowerCase())
+      c.name.toLowerCase().includes(search.toLowerCase()),
   );
   const online = cameras.filter((c) => c.status === 'ONLINE' || c.status === 'Online').length;
 
@@ -57,9 +74,11 @@ export default function CamerasPage() {
       name: form.name,
       rtsp_url: form.rtsp_url,
       location: form.location,
+      sop_name: form.sop_name || 'general_detection',
+      ...(form.group_id ? { group_id: form.group_id } : {}),
       status: 'OFFLINE',
     });
-    setForm({ name: '', rtsp_url: '', location: '', group: '', sop_name: 'general_detection' });
+    setForm({ name: '', rtsp_url: '', location: '', group_id: '', sop_name: 'general_detection' });
     setShowAdd(false);
   };
 
@@ -93,26 +112,16 @@ export default function CamerasPage() {
     const reader = new FileReader();
     reader.onload = (ev) => {
       try {
-        const text = ev.target?.result as string;
-        const lines = text.split(/\r?\n/).filter((l) => l.trim());
-        if (lines.length < 2) {
+        const text = String(ev.target?.result ?? '');
+        const rows = parseCsvRecords(text);
+        if (rows.length === 0) {
           setImportError('CSV must have a header row and at least one data row');
           setCsvRows([]);
           return;
         }
-        const headers = lines[0].split(',').map((h) => h.trim());
-        const rows: Record<string, string>[] = [];
-        for (let i = 1; i < lines.length; i++) {
-          const values = lines[i].split(',').map((v) => v.trim());
-          const row: Record<string, string> = {};
-          headers.forEach((h, idx) => {
-            row[h] = values[idx] || '';
-          });
-          rows.push(row);
-        }
         setCsvRows(rows);
-      } catch {
-        setImportError('Failed to parse CSV file');
+      } catch (err: unknown) {
+        setImportError(err instanceof Error ? err.message : 'Failed to parse CSV file');
         setCsvRows([]);
       }
     };
@@ -124,7 +133,7 @@ export default function CamerasPage() {
     setImportSuccess('');
     if (csvRows.length === 0) return;
 
-    const cameras = csvRows.map((row) => ({
+    const payload = csvRows.map((row) => ({
       name: row.name || '',
       rtsp_url: row.rtsp_url || '',
       location: row.location || '',
@@ -134,11 +143,11 @@ export default function CamerasPage() {
     }));
 
     try {
-      const result = await bulkImport.mutateAsync(cameras);
+      const result = await bulkImport.mutateAsync(payload);
       setImportSuccess(`Imported ${result.imported} cameras${result.failed > 0 ? `, ${result.failed} failed` : ''}`);
       setCsvRows([]);
-    } catch (err: any) {
-      setImportError(err?.response?.data?.message || 'Import failed');
+    } catch (err: unknown) {
+      setImportError(getApiErrorMessage(err, 'Import failed'));
     }
   };
 
@@ -171,21 +180,46 @@ export default function CamerasPage() {
         <div className="glass-card rounded-xl border border-blue-500/20 p-6 space-y-4">
           <h3 className="text-sm font-semibold text-white">Add New Camera</h3>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {[
-              { key: 'name', label: 'Camera Name', placeholder: 'Main Entrance' },
-              { key: 'rtsp_url', label: 'RTSP URL', placeholder: 'rtsp://192.168.1.100:554/stream' },
-              { key: 'location', label: 'Location', placeholder: 'Building A' },
-            ].map((f) => (
+            {CREATE_FIELDS.map((f) => (
               <div key={f.key} className={f.key === 'rtsp_url' ? 'md:col-span-2' : ''}>
                 <label className="block text-xs font-medium text-slate-400 mb-1.5">{f.label}</label>
                 <input
-                  value={(form as any)[f.key]}
+                  value={form[f.key]}
                   onChange={(e) => setForm((prev) => ({ ...prev, [f.key]: e.target.value }))}
                   placeholder={f.placeholder}
                   className="w-full bg-slate-900/60 border border-slate-700/60 rounded-lg px-3 py-2 text-sm text-white placeholder:text-slate-600 focus:outline-none focus:border-blue-500/50"
                 />
               </div>
             ))}
+            <div>
+              <label className="block text-xs font-medium text-slate-400 mb-1.5">Camera Group</label>
+              <select
+                value={form.group_id}
+                onChange={(e) => setForm((prev) => ({ ...prev, group_id: e.target.value }))}
+                className="w-full bg-slate-900/60 border border-slate-700/60 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-blue-500/50"
+              >
+                <option value="">No group</option>
+                {cameraGroups.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    {g.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-400 mb-1.5">AI Model (SOP)</label>
+              <select
+                value={form.sop_name}
+                onChange={(e) => setForm((prev) => ({ ...prev, sop_name: e.target.value }))}
+                className="w-full bg-slate-900/60 border border-slate-700/60 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-blue-500/50"
+              >
+                {SOP_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value} className="bg-slate-900 text-white">
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
           <div className="flex justify-end gap-2">
             <button onClick={() => setShowAdd(false)} className="px-4 py-2 text-sm text-slate-400">
@@ -193,7 +227,7 @@ export default function CamerasPage() {
             </button>
             <button
               onClick={() => runUiAction(handleCreate)}
-              disabled={createCamera.isPending}
+              disabled={createCamera.isPending || !form.name.trim() || !form.rtsp_url.trim()}
               className="flex items-center gap-2 bg-emerald-600 hover:bg-emerald-500 disabled:bg-emerald-900 text-white text-sm px-4 py-2 rounded-lg"
             >
               {createCamera.isPending ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <TestTube className="w-3.5 h-3.5" />}
@@ -220,7 +254,7 @@ export default function CamerasPage() {
               onClick={() => setGroup(g)}
               className={cn(
                 'px-3 py-1.5 text-xs font-medium rounded-md transition-all whitespace-nowrap',
-                group === g ? 'bg-blue-600 text-white' : 'text-slate-500 hover:text-white'
+                group === g ? 'bg-blue-600 text-white' : 'text-slate-500 hover:text-white',
               )}
             >
               {g}
@@ -355,6 +389,7 @@ function CameraCard({
     <div className="glass-card rounded-xl border border-slate-800/60 overflow-hidden group hover:border-slate-700 transition-all">
       <div className="aspect-video bg-slate-950 relative flex items-center justify-center overflow-hidden">
         {cam.snapshot_url ? (
+          // eslint-disable-next-line @next/next/no-img-element
           <img src={cam.snapshot_url} alt={cam.name} className="w-full h-full object-cover" />
         ) : isOnline ? (
           <Camera className="w-8 h-8 text-slate-800" />
@@ -365,7 +400,7 @@ function CameraCard({
           <span
             className={cn(
               'text-[9px] font-bold px-2 py-0.5 rounded',
-              isOnline ? 'bg-emerald-500/20 text-emerald-400' : 'bg-red-500/20 text-red-400'
+              isOnline ? 'bg-emerald-500/20 text-emerald-400' : 'bg-red-500/20 text-red-400',
             )}
           >
             {isOnline ? 'Online' : 'Offline'}

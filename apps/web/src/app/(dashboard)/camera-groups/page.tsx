@@ -1,9 +1,9 @@
 'use client';
-import { runUiAction } from '@/lib/ui-action';
 
 import { useState } from 'react';
-import { Plus, Edit, Trash2, Loader2, Camera, X } from 'lucide-react';
+import { Plus, Edit, Trash2, Loader2, Camera } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { runUiAction } from '@/lib/ui-action';
 import {
   useCameraGroups,
   useCreateCameraGroup,
@@ -29,11 +29,11 @@ export default function CameraGroupsPage() {
 
   const [showModal, setShowModal] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [form, setForm] = useState({ name: '', location: '', camera_ids: [] as string[] });
+  const [form, setForm] = useState({ name: '', location: '', cameraIds: [] as string[] });
 
   const openCreate = () => {
     setEditingId(null);
-    setForm({ name: '', location: '', camera_ids: [] });
+    setForm({ name: '', location: '', cameraIds: [] });
     setShowModal(true);
   };
 
@@ -42,7 +42,7 @@ export default function CameraGroupsPage() {
     setForm({
       name: group.name,
       location: group.location || '',
-      camera_ids: group.cameras?.map((c) => c.id) || [],
+      cameraIds: group.cameras?.map((c) => c.id) || [],
     });
     setShowModal(true);
   };
@@ -50,7 +50,7 @@ export default function CameraGroupsPage() {
   const closeModal = () => {
     setShowModal(false);
     setEditingId(null);
-    setForm({ name: '', location: '', camera_ids: [] });
+    setForm({ name: '', location: '', cameraIds: [] });
   };
 
   const handleSave = async () => {
@@ -65,9 +65,9 @@ export default function CameraGroupsPage() {
   const toggleCamera = (id: string) => {
     setForm((prev) => ({
       ...prev,
-      camera_ids: prev.camera_ids.includes(id)
-        ? prev.camera_ids.filter((c) => c !== id)
-        : [...prev.camera_ids, id],
+      cameraIds: prev.cameraIds.includes(id)
+        ? prev.cameraIds.filter((c) => c !== id)
+        : [...prev.cameraIds, id],
     }));
   };
 
@@ -133,7 +133,7 @@ export default function CameraGroupsPage() {
                         'text-[10px] px-2 py-0.5 rounded border',
                         c.status === 'ONLINE'
                           ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-400'
-                          : 'bg-slate-800 border-slate-700 text-slate-500'
+                          : 'bg-slate-800 border-slate-700 text-slate-500',
                       )}
                     >
                       {c.name}
@@ -187,7 +187,7 @@ export default function CameraGroupsPage() {
                   >
                     <input
                       type="checkbox"
-                      checked={form.camera_ids.includes(c.id)}
+                      checked={form.cameraIds.includes(c.id)}
                       onChange={() => toggleCamera(c.id)}
                       className="accent-blue-500"
                     />

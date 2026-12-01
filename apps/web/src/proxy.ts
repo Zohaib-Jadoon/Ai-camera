@@ -1,25 +1,44 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
+import {
+  isAuthRoute,
+  isJwtExpiredOrMalformed,
+  isProtectedDashboardPath,
+  sanitizeNextPath,
+} from './lib/route-auth';
 
 export function proxy(request: NextRequest) {
-  const { pathname } = request.nextUrl;
-
-  const isAuthPage = pathname.startsWith('/login') || pathname.startsWith('/register') || pathname.startsWith('/forgot-password') || pathname.startsWith('/reset-password');
-  const isDashboard = pathname.startsWith('/live') || pathname.startsWith('/cameras') || pathname.startsWith('/events') || pathname.startsWith('/alerts') || pathname.startsWith('/faces') || pathname.startsWith('/zones') || pathname.startsWith('/analytics') || pathname.startsWith('/settings') || pathname === '/' || pathname.startsWith('/dashboard');
-
+  const { pathname, search } = request.nextUrl;
   const token = request.cookies.get('auth-token')?.value;
+  const hasValidToken = Boolean(token && !isJwtExpiredOrMalformed(token));
 
-  if (isDashboard && !token) {
-    return NextResponse.redirect(new URL('/login', request.url));
+  if (isProtectedDashboardPath(pathname) && !hasValidToken) {
+    const loginUrl = new URL('/login', request.url);
+    const safeNext = sanitizeNextPath(`${pathname}${search}`, '');
+    if (safeNext) {
+      loginUrl.searchParams.set('next', safeNext);
+    }
+    const response = NextResponse.redirect(loginUrl);
+    if (token) {
+      response.cookies.delete('auth-token');
+    }
+    return response;
   }
 
-  if (isAuthPage && token) {
-    return NextResponse.redirect(new URL('/', request.url));
+  if (isAuthRoute(pathname)) {
+    if (hasValidToken) {
+      return NextResponse.redirect(new URL('/dashboard', request.url));
+    }
+    if (token) {
+      const response = NextResponse.next();
+      response.cookies.delete('auth-token');
+      return response;
+    }
   }
 
   return NextResponse.next();
 }
 
 export const config = {
-  matcher: ['/((?!api|_next/static|_next/image|favicon.ico|grid.svg|.*\\..*).*)'],
+  matcher: ['/((?!api|_next/static|_next/image|favicon.ico|.*\\..*).*)'],
 };

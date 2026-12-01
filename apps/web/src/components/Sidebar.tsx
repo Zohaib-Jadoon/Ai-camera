@@ -35,6 +35,7 @@ import {
 import { cn } from '@/lib/utils';
 import { useAuthStore, type UserRole } from '@/store/auth-store';
 import { usePeopleQuery } from '@/hooks/use-people-operations';
+import { performLogout } from '@/lib/auth-logout';
 
 type NavItem = {
   name: string;
@@ -76,7 +77,7 @@ export const navItems: NavItem[] = [
   { name: 'Settings',         href: '/settings',      icon: Settings },
 ];
 
-function canSee(itemRole: UserRole | undefined, userRole: UserRole): boolean {
+export function canSee(itemRole: UserRole | undefined, userRole: UserRole): boolean {
   if (!itemRole) return true;
   return ROLE_RANK[userRole] >= ROLE_RANK[itemRole];
 }
@@ -87,14 +88,12 @@ export default function Sidebar() {
   const user = useAuthStore((s) => s.user);
   const engineHealth = usePeopleQuery<{ status: string }>('/system/ai-status', !!user, 15000);
   const engineStatus = engineHealth.isError ? 'UNKNOWN' : engineHealth.data?.status ?? 'UNKNOWN';
-  const logout = useAuthStore((s) => s.logout);
 
   const userRole: UserRole = (user?.role as UserRole) ?? 'VIEWER';
 
-  const handleLogout = () => {
-    logout();
+  const handleLogout = async () => {
+    await performLogout();
     if (typeof window !== 'undefined') {
-      localStorage.removeItem('auth-storage');
       window.location.href = '/login';
     }
   };

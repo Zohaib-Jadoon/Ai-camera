@@ -10,7 +10,10 @@ import {
   X,
   UserCheck,
 } from 'lucide-react';
+import { api } from '@/lib/api';
 import { getSocket } from '@/lib/socket';
+import { playAlertChime } from '@/lib/alert-audio';
+import { runUiAction } from '@/lib/ui-action';
 import { useRouter } from 'next/navigation';
 import { useQueryClient } from '@tanstack/react-query';
 import { isWeaponType, corroboratedWeapon } from '@/lib/weapon-alert';
@@ -22,6 +25,7 @@ export type ToastSeverity = 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW';
 export interface AlertToast {
   dedupeKey?: string;
   id: string;
+  alertId?: string;
   title: string;
   message: string;
   severity: ToastSeverity;
@@ -33,73 +37,33 @@ export interface AlertToast {
   autoClose?: boolean;
 }
 
-// ── Web Audio API Synthesizer for Graceful Chimes ─────────────────────────────
-function playAlertSound(severity: ToastSeverity) {
-  if (typeof window === 'undefined') return;
-  const isMuted = localStorage.getItem('madad_alert_sound_muted') === 'true';
-  if (isMuted) return;
+interface SocketAlertPayload {
+  id?: string;
+  alert_id?: string;
+  object_type?: string;
+  alert_type?: string;
+  threat_family?: string;
+  camera_id?: string;
+  person_name?: string;
+  message?: string;
+  confidence?: number;
+  verified?: boolean;
+  review_status?: string;
+  weapon_verified?: boolean;
+  verification?: { method?: string; frames?: number; duration_ms?: number };
+  fire_verified?: boolean;
+  fire_verification?: { method?: string; frames?: number; duration_ms?: number; changes?: number };
+}
 
-  try {
-    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-
-    if (severity === 'CRITICAL') {
-      const osc1 = ctx.createOscillator();
-      const osc2 = ctx.createOscillator();
-      const gain = ctx.createGain();
-
-      osc1.type = 'sawtooth';
-      osc2.type = 'sine';
-      osc1.frequency.setValueAtTime(880, ctx.currentTime);
-      osc2.frequency.setValueAtTime(1174, ctx.currentTime + 0.1);
-
-      gain.gain.setValueAtTime(0.15, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.5);
-
-      osc1.connect(gain);
-      osc2.connect(gain);
-      gain.connect(ctx.destination);
-
-      osc1.start(ctx.currentTime);
-      osc2.start(ctx.currentTime + 0.1);
-      osc1.stop(ctx.currentTime + 0.2);
-      osc2.stop(ctx.currentTime + 0.5);
-    } else if (severity === 'HIGH') {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(587, ctx.currentTime);
-      osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.15);
-
-      gain.gain.setValueAtTime(0.1, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
-
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-
-      osc.start(ctx.currentTime);
-      osc.stop(ctx.currentTime + 0.35);
-    } else {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(523, ctx.currentTime);
-
-      gain.gain.setValueAtTime(0.05, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.2);
-
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-
-      osc.start(ctx.currentTime);
-      osc.stop(ctx.currentTime + 0.2);
-    }
-  } catch {
-    // Ignore audio context autoplay restrictions gracefully
-  }
+interface SocketPersonAlertPayload {
+  alert_id?: string;
+  id?: string;
+  person_id?: string;
+  person_name?: string;
+  camera_id?: string;
+  alert_type?: string;
+  message?: string;
+  confidence?: number;
 }
 
 export default function NotificationToastManager() {
@@ -109,7 +73,6 @@ export default function NotificationToastManager() {
   const qc = useQueryClient();
 
   const addToast = useCallback((toast: Omit<AlertToast, 'id' | 'timestamp'>) => {
-    // Verified urgent notices refresh promptly; routine notices stay debounced.
     const key = toast.dedupeKey ?? `${toast.cameraId || 'global'}-${toast.objectType || toast.title}`;
     const now = Date.now();
     for (const [oldKey, time] of Object.entries(lastAlertTimes.current)) {
@@ -117,7 +80,7 @@ export default function NotificationToastManager() {
     }
     const cooldownMs = alertCooldownMs(toast.severity, toast.objectType);
     if (lastAlertTimes.current[key] && now - lastAlertTimes.current[key] < cooldownMs) {
-      return; // Skip duplicate toast during cooldown
+      return;
     }
     lastAlertTimes.current[key] = now;
 
@@ -127,9 +90,8 @@ export default function NotificationToastManager() {
 
     setToasts((prev) => prioritizeAlerts(prev, newToast));
 
-    playAlertSound(newToast.severity);
+    playAlertChime(newToast.severity);
 
-    // Auto dismiss non-critical toasts after 6 seconds
     if (newToast.severity !== 'CRITICAL') {
       setTimeout(() => {
         setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -141,30 +103,38 @@ export default function NotificationToastManager() {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  const handleAcknowledge = useCallback(async (id: string) => {
-    removeToast(id);
-    qc.invalidateQueries({ queryKey: ['alerts'] });
-    qc.invalidateQueries({ queryKey: ['notifications'] });
-  }, [removeToast, qc]);
+  const handleAcknowledge = useCallback(
+    async (toast: AlertToast) => {
+      await runUiAction(async () => {
+        if (toast.alertId) {
+          await api.patch(`/alerts/${toast.alertId}/status`, { status: 'ACKNOWLEDGED' });
+        }
+        removeToast(toast.id);
+        await Promise.all([
+          qc.invalidateQueries({ queryKey: ['alerts'] }),
+          qc.invalidateQueries({ queryKey: ['notifications'] }),
+          qc.invalidateQueries({ queryKey: ['notifications', 'unread-count'] }),
+        ]);
+      });
+    },
+    [removeToast, qc],
+  );
 
-  // Listen to WebSocket detection alert streams
   useEffect(() => {
     const socket = getSocket();
 
-    const onAlert = (payload: any) => {
+    const onAlert = (payload: SocketAlertPayload) => {
       const objType = (payload.object_type || payload.alert_type || '').toUpperCase();
       if (isWeaponType(objType) && !corroboratedWeapon(payload)) return;
       if ((isFireType(objType) || isFireType(payload.alert_type)) && !corroboratedFire(payload)) return;
 
-      // Filter out generic routine object detections (person, car, truck) from triggering floating popups.
-      // Floating popups are reserved ONLY for genuine alerts & face recognition matches.
-      const isRoutine = ['PERSON', 'HAND', 'CAR', 'TRUCK', 'BUS', 'MOTORCYCLE', 'BICYCLE', 'DOG', 'CAT'].includes(objType)
-        && !payload.alert_type?.includes('INTRUSION')
-        && !payload.alert_type?.includes('WEAPON');
+      const isRoutine =
+        ['PERSON', 'HAND', 'CAR', 'TRUCK', 'BUS', 'MOTORCYCLE', 'BICYCLE', 'DOG', 'CAT'].includes(objType) &&
+        !payload.alert_type?.includes('INTRUSION') &&
+        !payload.alert_type?.includes('WEAPON');
 
       if (isRoutine) {
-        // Just refresh query cache for background lists
-        qc.invalidateQueries({ queryKey: ['alerts'] });
+        void qc.invalidateQueries({ queryKey: ['alerts'] });
         return;
       }
 
@@ -173,22 +143,24 @@ export default function NotificationToastManager() {
       let msg = `Triggered on camera ${payload.camera_id?.slice(0, 8) || 'System'}`;
 
       if (isWeaponType(objType)) {
-        severity = 'CRITICAL'; title = 'Possible weapon — review required';
+        severity = 'CRITICAL';
+        title = 'Possible weapon — review required';
         msg = payload.message || 'Repeated-frame and crop checks passed. Confirm against live video.';
       } else if (isFireType(objType) || isFireType(payload.alert_type)) {
-        severity = 'CRITICAL'; title = 'Possible fire / smoke — review required';
+        severity = 'CRITICAL';
+        title = 'Possible fire / smoke — review required';
         msg = payload.message || 'Model, crop and temporal checks passed. Check the live video promptly.';
       } else if (objType.includes('INTRUSION') || objType.includes('FIGHT') || objType.includes('FALL')) {
         severity = 'CRITICAL';
         title = `CRITICAL: ${objType.replace(/_/g, ' ')}`;
-        msg = `Unpermitted security breach detected`;
+        msg = 'Unpermitted security breach detected';
       } else if (objType.includes('PPE') || objType.includes('SPEED') || objType.includes('WRONG_WAY')) {
         severity = 'HIGH';
         title = `WARNING: ${objType.replace(/_/g, ' ')}`;
-        msg = `Safety rule violation detected`;
+        msg = 'Safety rule violation detected';
       } else if (objType.includes('UNKNOWN_FACE')) {
         severity = 'LOW';
-        title = `Visitor Detected`;
+        title = 'Visitor Detected';
         msg = `Unenrolled face on camera ${payload.camera_id?.slice(0, 8) || 'feed'}`;
       } else if (objType.includes('KNOWN_FACE')) {
         severity = 'LOW';
@@ -196,11 +168,12 @@ export default function NotificationToastManager() {
         msg = `Face recognition match confirmed (${Math.round((payload.confidence || 0.95) * 100)}%)`;
       } else {
         title = `${objType.replace(/_/g, ' ')} Alert`;
-        msg = `Security rule trigger active`;
+        msg = 'Security rule trigger active';
       }
 
       addToast({
         dedupeKey: threatDedupeKey(payload.camera_id, objType, payload.threat_family),
+        alertId: payload.alert_id || payload.id,
         title,
         message: msg,
         severity,
@@ -209,18 +182,21 @@ export default function NotificationToastManager() {
         confidence: payload.confidence,
       });
 
-      qc.invalidateQueries({ queryKey: ['alerts'] });
-      qc.invalidateQueries({ queryKey: ['notifications'] });
-      qc.invalidateQueries({ queryKey: ['notifications', 'unread-count'] });
+      void qc.invalidateQueries({ queryKey: ['alerts'] });
+      void qc.invalidateQueries({ queryKey: ['notifications'] });
+      void qc.invalidateQueries({ queryKey: ['notifications', 'unread-count'] });
     };
 
-    const onPersonAlert = (payload: any) => {
+    const onPersonAlert = (payload: SocketPersonAlertPayload) => {
       void qc.invalidateQueries({ queryKey: ['alerts'] });
       void qc.invalidateQueries({ queryKey: ['people-operations'] });
       addToast({
         dedupeKey: payload.alert_id || `person-${payload.person_id}-${payload.camera_id}-${payload.alert_type || 'recognized'}`,
-        title: payload.alert_type?.startsWith('ROOM_') ? `${payload.alert_type.replace(/_/g, ' ')}: ${payload.person_name}` : `Recognized: ${payload.person_name || 'Registered Subject'}`,
-        message: payload.message || `Subject detected on camera feed`,
+        alertId: payload.alert_id || payload.id,
+        title: payload.alert_type?.startsWith('ROOM_')
+          ? `${payload.alert_type.replace(/_/g, ' ')}: ${payload.person_name}`
+          : `Recognized: ${payload.person_name || 'Registered Subject'}`,
+        message: payload.message || 'Subject detected on camera feed',
         severity: 'LOW',
         cameraId: payload.camera_id,
         objectType: payload.alert_type || 'KNOWN_FACE',
@@ -326,7 +302,7 @@ export default function NotificationToastManager() {
                     <span>Watch Feed</span>
                   </button>
                   <button
-                    onClick={() => handleAcknowledge(toast.id)}
+                    onClick={() => void handleAcknowledge(toast)}
                     className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-[10px] transition-colors"
                   >
                     Ack

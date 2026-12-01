@@ -1,15 +1,16 @@
 'use client';
-import { runUiAction } from '@/lib/ui-action';
 
 import { useState } from 'react';
-import { Plus, Edit, Trash2, Loader2, Webhook, Send, X } from 'lucide-react';
+import { Plus, Edit, Trash2, Loader2, Send } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { runUiAction, getApiErrorMessage } from '@/lib/ui-action';
 import {
   useWebhooks,
   useCreateWebhook,
   useUpdateWebhook,
   useDeleteWebhook,
-  WebhookConfig,
+  useTestWebhook,
+  type WebhookConfig,
 } from '@/hooks/use-api';
 import {
   Dialog,
@@ -26,9 +27,12 @@ export default function WebhooksPage() {
   const createWebhook = useCreateWebhook();
   const updateWebhook = useUpdateWebhook();
   const deleteWebhook = useDeleteWebhook();
+  const testWebhook = useTestWebhook();
 
   const [showModal, setShowModal] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingHasSecret, setEditingHasSecret] = useState(false);
+  const [testNotice, setTestNotice] = useState<{ id: string; ok: boolean; text: string } | null>(null);
   const [form, setForm] = useState({
     name: '',
     url: '',
@@ -39,17 +43,19 @@ export default function WebhooksPage() {
 
   const openCreate = () => {
     setEditingId(null);
+    setEditingHasSecret(false);
     setForm({ name: '', url: '', events: [], secret: '', enabled: true });
     setShowModal(true);
   };
 
   const openEdit = (wh: WebhookConfig) => {
     setEditingId(wh.id);
+    setEditingHasSecret(Boolean(wh.has_secret));
     setForm({
       name: wh.name,
       url: wh.url,
       events: wh.events || [],
-      secret: wh.secret || '',
+      secret: '',
       enabled: wh.enabled,
     });
     setShowModal(true);
@@ -58,16 +64,44 @@ export default function WebhooksPage() {
   const closeModal = () => {
     setShowModal(false);
     setEditingId(null);
+    setEditingHasSecret(false);
     setForm({ name: '', url: '', events: [], secret: '', enabled: true });
   };
 
   const handleSave = async () => {
+    const basePayload = {
+      name: form.name.trim(),
+      url: form.url.trim(),
+      events: form.events,
+      enabled: form.enabled,
+      ...(form.secret.trim() ? { secret: form.secret.trim() } : {}),
+    };
     if (editingId) {
-      await updateWebhook.mutateAsync({ id: editingId, ...form });
+      await updateWebhook.mutateAsync({ id: editingId, ...basePayload });
     } else {
-      await createWebhook.mutateAsync(form);
+      await createWebhook.mutateAsync(basePayload);
     }
     closeModal();
+  };
+
+  const handleTest = async (id: string) => {
+    setTestNotice(null);
+    try {
+      const result = await testWebhook.mutateAsync(id);
+      setTestNotice({
+        id,
+        ok: result.success,
+        text: result.success
+          ? `Test delivered (HTTP ${result.status ?? 200})`
+          : result.error || `Delivery failed${result.status ? ` (HTTP ${result.status})` : ''}`,
+      });
+    } catch (err: unknown) {
+      setTestNotice({
+        id,
+        ok: false,
+        text: getApiErrorMessage(err, 'Webhook test request failed'),
+      });
+    }
   };
 
   const toggleEvent = (evt: string) => {
@@ -91,6 +125,19 @@ export default function WebhooksPage() {
           <Plus className="w-4 h-4" /> Add Webhook
         </button>
       </div>
+
+      {testNotice && (
+        <div
+          className={cn(
+            'rounded-lg border px-4 py-2 text-xs',
+            testNotice.ok
+              ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+              : 'border-red-500/30 bg-red-500/10 text-red-300',
+          )}
+        >
+          {testNotice.text}
+        </div>
+      )}
 
       <div className="glass-card rounded-xl border border-slate-800/60 overflow-hidden">
         <div className="grid grid-cols-[1fr_1.5fr_1fr_auto_auto_auto] gap-4 px-4 py-3 border-b border-slate-800/60 text-[10px] text-slate-500 uppercase tracking-wider font-semibold items-center">
@@ -126,8 +173,9 @@ export default function WebhooksPage() {
                   {wh.enabled ? 'ON' : 'OFF'}
                 </span>
                 <button
-                  onClick={() => fetch('/api/webhooks/test', { method: 'POST', body: JSON.stringify({ id: wh.id }) })}
-                  className="p-1.5 rounded-md hover:bg-slate-800 text-slate-500 hover:text-blue-400"
+                  onClick={() => void handleTest(wh.id)}
+                  disabled={testWebhook.isPending}
+                  className="p-1.5 rounded-md hover:bg-slate-800 text-slate-500 hover:text-blue-400 disabled:opacity-40"
                   title="Test webhook"
                 >
                   <Send className="w-3.5 h-3.5" />
@@ -186,12 +234,13 @@ export default function WebhooksPage() {
                 {eventOptions.map((e) => (
                   <button
                     key={e}
+                    type="button"
                     onClick={() => toggleEvent(e)}
                     className={cn(
                       'px-2 py-1 text-[10px] font-medium rounded border transition-colors',
                       form.events.includes(e)
                         ? 'bg-blue-600/20 border-blue-500/40 text-blue-400'
-                        : 'bg-slate-800 border-slate-700 text-slate-500'
+                        : 'bg-slate-800 border-slate-700 text-slate-500',
                     )}
                   >
                     {e}
@@ -206,7 +255,7 @@ export default function WebhooksPage() {
                 value={form.secret}
                 onChange={(e) => setForm((p) => ({ ...p, secret: e.target.value }))}
                 className="w-full bg-slate-900/60 border border-slate-700/60 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-blue-500/50"
-                placeholder="HMAC signing key"
+                placeholder={editingHasSecret ? 'Secret configured (enter new key to rotate)' : 'HMAC signing key'}
               />
             </div>
             <div className="flex items-center gap-2">
@@ -225,7 +274,7 @@ export default function WebhooksPage() {
             </button>
             <button
               onClick={() => runUiAction(handleSave)}
-              disabled={createWebhook.isPending || updateWebhook.isPending}
+              disabled={createWebhook.isPending || updateWebhook.isPending || !form.name.trim() || !form.url.trim()}
               className="flex items-center gap-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-medium px-4 py-2 rounded-lg transition-colors"
             >
               {(createWebhook.isPending || updateWebhook.isPending) && <Loader2 className="w-3 h-3 animate-spin" />}

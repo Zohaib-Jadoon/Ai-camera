@@ -5,6 +5,8 @@ import { useState, Suspense } from 'react';
 import { Shield, Eye, EyeOff, ArrowRight, Lock, Mail, AlertCircle, RefreshCw } from 'lucide-react';
 import { useAuthLogin } from '@/hooks/use-api';
 import { useAuthStore } from '@/store/auth-store';
+import { sanitizeNextPath } from '@/lib/route-auth';
+import { getApiErrorMessage } from '@/lib/ui-action';
 import { useRouter, useSearchParams } from 'next/navigation';
 import BackgroundParticles from '@/components/BackgroundParticles';
 
@@ -25,17 +27,18 @@ function LoginForm() {
     setError('');
     try {
       const res = await loginMutation.mutateAsync({ email, password });
-      setAuth(res.user as any, res.access_token, (res as any).refresh_token);
+      setAuth(res.user, res.access_token, res.refresh_token);
       const next = searchParams.get('next');
-      const destination = next && next.startsWith('/') ? next : '/dashboard';
+      const destination = sanitizeNextPath(next, '/dashboard');
       router.replace(destination);
-    } catch (err: any) {
-      setError(err.response?.data?.message || 'Invalid credentials');
+    } catch (err: unknown) {
+      setError(getApiErrorMessage(err, 'Invalid credentials'));
     }
   };
 
   const handleGoogleLogin = () => {
-    window.location.href = `${process.env.NEXT_PUBLIC_API_URL}/auth/google`;
+    const base = (process.env.NEXT_PUBLIC_API_URL || '').replace(/\/+$/, '');
+    window.location.href = `${base}/api/auth/google`;
   };
 
   return (
@@ -93,6 +96,7 @@ function LoginForm() {
               <input
                 type={showPass ? 'text' : 'password'}
                 required
+                maxLength={72}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="••••••••"

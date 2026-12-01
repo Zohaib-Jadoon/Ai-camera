@@ -3,6 +3,7 @@
 import Header from '@/components/Header';
 import { useAuthStore } from '@/store/auth-store';
 import { useCameras, useAlerts, useDetections, useStats } from '@/hooks/use-api';
+import { usePeopleQuery } from '@/hooks/use-people-operations';
 import { Activity, ShieldAlert, Cpu, CheckCircle2, Video, ArrowUpRight, Zap, Eye } from 'lucide-react';
 import Link from 'next/link';
 import { motion } from 'framer-motion';
@@ -13,15 +14,17 @@ export default function DashboardPage() {
   const { data: cameras = [] } = useCameras();
   const { data: alerts = [] } = useAlerts();
   const { data: detections = [] } = useDetections(8);
+  const engineHealth = usePeopleQuery<{ status: string }>('/system/ai-status', !!user, 15000);
+  const aiStatus = engineHealth.isError ? 'UNKNOWN' : (engineHealth.data?.status ?? 'UNKNOWN');
 
   const onlineCameras = cameras.filter((c) => c.status === 'ONLINE').length;
+  const uptimePercent = cameras.length > 0 ? Math.round((onlineCameras / cameras.length) * 100) : null;
   const criticalAlerts = alerts.filter((a) => a.severity === 'CRITICAL' || a.severity === 'HIGH').length;
 
   return (
     <div className="flex-1 flex flex-col gap-6 max-w-7xl mx-auto w-full">
       <Header />
-      
-      {/* Operator Telemetry Hero Section */}
+
       <motion.div
         initial={{ opacity: 0, y: 12 }}
         animate={{ opacity: 1, y: 0 }}
@@ -32,18 +35,18 @@ export default function DashboardPage() {
           <div>
             <div className="flex items-center gap-2 mb-2">
               <span className="px-2.5 py-1 rounded-full text-[10px] font-bold tracking-wider bg-sky-500/20 text-sky-300 border border-sky-400/30 uppercase font-mono-data">
-                SYSTEM OPERATIONAL
+                {aiStatus === 'READY' ? 'SYSTEM OPERATIONAL' : `STATUS ${aiStatus}`}
               </span>
-              <span className="text-xs text-slate-400 font-mono-data">• AI CORE ONLINE</span>
+              <span className="text-xs text-slate-400 font-mono-data">· AI CORE {aiStatus}</span>
             </div>
             <h1 className="text-2xl md:text-3xl font-extrabold tracking-tight text-white font-mono-data">
-              COMMAND CENTER // <span className="text-gradient capitalize">{user?.name || 'Operator'}</span>
+              COMMAND CENTER / <span className="text-gradient capitalize">{user?.name || 'Operator'}</span>
             </h1>
             <p className="text-xs md:text-sm text-slate-400 mt-1 max-w-xl">
-              Real-time neural surveillance telemetry, automated threat detection & city-wide edge stream orchestration.
+              Real-time neural surveillance telemetry, automated threat detection &amp; edge stream orchestration.
             </p>
           </div>
-          
+
           <div className="flex items-center gap-3">
             <Link
               href="/live"
@@ -56,7 +59,6 @@ export default function DashboardPage() {
         </div>
       </motion.div>
 
-      {/* Quick Telemetry Metric Cards */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
         <div className="p-5 rounded-2xl glass-card relative overflow-hidden group">
           <div className="stat-shimmer absolute inset-0 pointer-events-none" />
@@ -70,8 +72,8 @@ export default function DashboardPage() {
             {onlineCameras} <span className="text-xs font-medium text-slate-500">/ {cameras.length}</span>
           </p>
           <div className="mt-2 flex items-center gap-1.5 text-[11px] text-emerald-400 font-mono-data">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 live-indicator" />
-            <span>100% feed uptime</span>
+            <span className={`w-1.5 h-1.5 rounded-full ${onlineCameras > 0 ? 'bg-emerald-400 live-indicator' : 'bg-slate-500'}`} />
+            <span>{uptimePercent === null ? 'No streams registered' : `${uptimePercent}% streams online`}</span>
           </div>
         </div>
 
@@ -98,10 +100,16 @@ export default function DashboardPage() {
             </div>
           </div>
           <p className="text-3xl font-black text-white mt-3 font-mono-data">
-            {stats?.fps_average ?? 15} <span className="text-xs font-medium text-slate-500">FPS</span>
+            {stats?.fps_average != null ? (
+              <>
+                {stats.fps_average} <span className="text-xs font-medium text-slate-500">FPS</span>
+              </>
+            ) : (
+              <span className="text-lg text-slate-400">N/A</span>
+            )}
           </p>
           <div className="mt-2 text-[11px] text-indigo-300 font-mono-data">
-            YOLOv8 Edge Acceleration
+            {stats?.totalDetections != null ? `${stats.totalDetections} detections logged` : 'YOLOv8 Edge Pipeline'}
           </div>
         </div>
 
@@ -113,18 +121,21 @@ export default function DashboardPage() {
             </div>
           </div>
           <p className="text-3xl font-black text-white mt-3 font-mono-data">
-            {stats?.inference_latency ?? 42}<span className="text-xs font-medium text-slate-500">ms</span>
+            {stats?.inference_latency != null ? (
+              <>
+                {stats.inference_latency}<span className="text-xs font-medium text-slate-500">ms</span>
+              </>
+            ) : (
+              <span className="text-lg text-slate-400">N/A</span>
+            )}
           </p>
           <div className="mt-2 text-[11px] text-emerald-400 font-mono-data">
-            Sub-50ms ultra low latency
+            AI Engine: {aiStatus}
           </div>
         </div>
       </div>
 
-      {/* Core Monitoring Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        
-        {/* Cameras Overview Panel */}
         <div className="lg:col-span-2 p-6 rounded-2xl glass-panel flex flex-col gap-5">
           <div className="flex justify-between items-center border-b border-white/[0.06] pb-4">
             <div className="flex items-center gap-2">
@@ -173,7 +184,6 @@ export default function DashboardPage() {
           </div>
         </div>
 
-        {/* Edge Detection Feed */}
         <div className="p-6 rounded-2xl glass-panel flex flex-col gap-5">
           <div className="flex justify-between items-center border-b border-white/[0.06] pb-4">
             <div className="flex items-center gap-2">
@@ -206,7 +216,6 @@ export default function DashboardPage() {
             )}
           </div>
         </div>
-
       </div>
     </div>
   );

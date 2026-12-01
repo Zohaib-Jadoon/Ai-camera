@@ -5,12 +5,13 @@ import Link from 'next/link';
 import { isAxiosError } from 'axios';
 import { useAuthStore } from '@/store/auth-store';
 import { usePeopleQuery, usePeopleUpdate, type IntelligenceCamera, type AttendancePerson, type AttendanceRow, type CountRow, type JourneyRow, type RoomMovementRow } from '@/hooks/use-people-operations';
+import { tryParseTimeMinutes } from '@/lib/time-utils';
 
 const inputStyle = 'rounded border border-white/20 bg-slate-950 p-2 text-sm text-white';
 const buttonStyle = 'rounded bg-blue-600 px-4 py-2 text-sm text-white disabled:opacity-50';
 const panel = 'rounded-xl border border-white/10 bg-slate-900/60 p-5 space-y-4';
 const clock = (minutes: number) => `${Math.floor(minutes / 60).toString().padStart(2, '0')}:${(minutes % 60).toString().padStart(2, '0')}`;
-const minutes = (value: FormDataEntryValue | null) => String(value).split(':').reduce((h, m) => h * 60 + Number(m), 0);
+const minutes = (value: FormDataEntryValue | null) => tryParseTimeMinutes(String(value ?? '')) ?? 0;
 const displayTime = (value: string | null, timezone?: string) => value ? new Date(value).toLocaleString(undefined, { timeZone: timezone }) : 'Not observed';
 
 function SaveFeedback({ pending, error, saved }: { pending: boolean; error: unknown; saved: boolean }) {

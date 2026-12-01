@@ -1,7 +1,7 @@
 'use client';
 
 import { useState } from 'react';
-import { Bell, ShieldAlert, Eye, Clock, Camera, CheckCircle, XCircle, Loader2 } from 'lucide-react';
+import { ShieldAlert, Eye, Clock, Camera, CheckCircle, Loader2 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useAlerts, useUpdateAlertStatus, AlertItem } from '@/hooks/use-api';
 import AlertDetailModal from '@/components/AlertDetailModal';

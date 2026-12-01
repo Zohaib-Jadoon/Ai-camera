@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { useState, Suspense } from 'react';
 import { Shield, Eye, EyeOff, Lock, AlertCircle, CheckCircle2, RefreshCw } from 'lucide-react';
 import { useAuthResetPassword } from '@/hooks/use-api';
+import { getApiErrorMessage } from '@/lib/ui-action';
 import { useRouter, useSearchParams } from 'next/navigation';
 import BackgroundParticles from '@/components/BackgroundParticles';
 
@@ -32,8 +33,8 @@ function ResetPasswordForm() {
       await resetMutation.mutateAsync({ token, password });
       setSuccess(true);
       setTimeout(() => router.push('/login'), 2500);
-    } catch (err: any) {
-      setError(err.response?.data?.message || 'Password reset failed');
+    } catch (err: unknown) {
+      setError(getApiErrorMessage(err, 'Password reset failed'));
     }
   };
 
@@ -76,6 +77,8 @@ function ResetPasswordForm() {
                 <input
                   type={showPass ? 'text' : 'password'}
                   required
+                  minLength={8}
+                  maxLength={72}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="••••••••"

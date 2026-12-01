@@ -1,41 +1,57 @@
 'use client';
 
-import { useEffect, Suspense } from 'react';
+import { useEffect, useRef, Suspense } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { useAuthStore } from '@/store/auth-store';
+import { useAuthStore, type AuthUser } from '@/store/auth-store';
+import { api } from '@/lib/api';
 import { Shield } from 'lucide-react';
+
+interface OAuthExchangeResponse {
+  access_token: string;
+  refresh_token?: string;
+  user: AuthUser;
+}
 
 /**
  * /auth/callback
  *
- * The backend redirects here after a successful Google OAuth flow with:
- *   ?access_token=...&refresh_token=...&user=<JSON>
- *
- * This page reads those params, stores them in Zustand + cookie,
- * then redirects to /dashboard.
+ * Receives a short-lived single-use opaque code (?code=...) from Google OAuth
+ * and exchanges it server-side via POST /api/auth/oauth/exchange so tokens
+ * never appear in URL history or Referer headers.
  */
 function OAuthCallbackHandler() {
   const router = useRouter();
   const params = useSearchParams();
   const setAuth = useAuthStore((s) => s.setAuth);
+  const exchangedRef = useRef(false);
 
   useEffect(() => {
-    const access_token = params.get('access_token');
-    const refresh_token = params.get('refresh_token');
-    const userRaw = params.get('user');
+    if (exchangedRef.current) return;
+    exchangedRef.current = true;
 
-    if (!access_token || !userRaw) {
+    const code = params.get('code');
+    if (!code) {
       router.replace('/login?reason=oauth_failed');
       return;
     }
 
-    try {
-      const user = JSON.parse(userRaw);
-      setAuth(user, access_token, refresh_token ?? undefined);
-      router.replace('/dashboard');
-    } catch {
-      router.replace('/login?reason=oauth_failed');
-    }
+    let cancelled = false;
+    api
+      .post<OAuthExchangeResponse>('/auth/oauth/exchange', { code })
+      .then(({ data }) => {
+        if (cancelled) return;
+        setAuth(data.user, data.access_token, data.refresh_token);
+        router.replace('/dashboard');
+      })
+      .catch(() => {
+        if (!cancelled) {
+          router.replace('/login?reason=oauth_failed');
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [params, router, setAuth]);
 
   return (
