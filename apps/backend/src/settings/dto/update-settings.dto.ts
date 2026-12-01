@@ -1,4 +1,4 @@
-import { IsOptional, IsBoolean, IsNumber, Min, Max } from 'class-validator';
+import { IsBoolean, IsNumber, IsOptional, Max, Min } from 'class-validator';
 import { ApiPropertyOptional } from '@nestjs/swagger';
 
 export class UpdateSettingsDto {
@@ -7,7 +7,11 @@ export class UpdateSettingsDto {
   @IsBoolean()
   ai_enabled?: boolean;
 
-  @ApiPropertyOptional({ description: 'AI confidence threshold', minimum: 0, maximum: 1 })
+  @ApiPropertyOptional({
+    description: 'AI confidence threshold',
+    minimum: 0,
+    maximum: 1,
+  })
   @IsOptional()
   @IsNumber()
   @Min(0)

@@ -1,4 +1,13 @@
-import { Controller, Get, Post, Body, Patch, Param, Delete, UseGuards } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Post,
+  Body,
+  Patch,
+  Param,
+  Delete,
+  UseGuards,
+} from '@nestjs/common';
 import { ZoneService } from './zone.service';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { RolesGuard } from '../auth/roles.guard';
@@ -8,11 +17,10 @@ import { CreateZoneDto } from './dto/create-zone.dto';
 import { UpdateZoneDto } from './dto/update-zone.dto';
 import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 
-// Auth is handled globally; use @Public() to exempt specific routes if needed.
-
 @ApiTags('zones')
 @ApiBearerAuth()
 @Controller('zones')
+@UseGuards(JwtAuthGuard, RolesGuard)
 export class ZoneController {
   constructor(private readonly zoneService: ZoneService) {}
 

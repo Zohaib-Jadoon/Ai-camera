@@ -1,5 +1,10 @@
 import 'reflect-metadata';
-import { BadRequestException, Logger, ValidationPipe } from '@nestjs/common';
+import {
+  ArgumentsHost,
+  BadRequestException,
+  Logger,
+  ValidationPipe,
+} from '@nestjs/common';
 import { IsBoolean } from 'class-validator';
 import { APP_VALIDATION_PIPE_OPTIONS } from '../pipes/validation-pipe.options';
 import { GlobalExceptionFilter } from './global-exception.filter';
@@ -9,23 +14,33 @@ class BooleanFlagDto {
   enabled!: boolean;
 }
 
+function createMockHost(req: Record<string, unknown>) {
+  const response = {
+    status: jest.fn().mockReturnThis(),
+    json: jest.fn(),
+  };
+  const host = {
+    switchToHttp: () => ({
+      getRequest: () => req,
+      getResponse: () => response,
+    }),
+  } as unknown as ArgumentsHost;
+  return { host, response };
+}
+
 describe('safe error reporting', () => {
   afterEach(() => jest.restoreAllMocks());
 
   it('does not log request bodies or query tokens on validation errors', () => {
-    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => {});
-    const response: any = { status: jest.fn().mockReturnThis(), json: jest.fn() };
-    const host: any = {
-      switchToHttp: () => ({
-        getRequest: () => ({
-          method: 'POST',
-          path: '/api/cameras',
-          url: '/api/cameras?token=private',
-          body: { password: 'private' },
-        }),
-        getResponse: () => response,
-      }),
-    };
+    const warn = jest
+      .spyOn(Logger.prototype, 'warn')
+      .mockImplementation(() => {});
+    const { host, response } = createMockHost({
+      method: 'POST',
+      path: '/api/cameras',
+      url: '/api/cameras?token=private',
+      body: { password: 'private' },
+    });
     new GlobalExceptionFilter().catch(
       new BadRequestException('Invalid request'),
       host,
@@ -35,16 +50,19 @@ describe('safe error reporting', () => {
   });
 
   it('does not expose Prisma query diagnostics in responses or logs', () => {
-    const error = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => {});
-    const response: any = { status: jest.fn().mockReturnThis(), json: jest.fn() };
-    const host: any = {
-      switchToHttp: () => ({
-        getRequest: () => ({ method: 'POST', path: '/api/cameras' }),
-        getResponse: () => response,
-      }),
-    };
+    const error = jest
+      .spyOn(Logger.prototype, 'error')
+      .mockImplementation(() => {});
+    const { host, response } = createMockHost({
+      method: 'POST',
+      path: '/api/cameras',
+    });
     new GlobalExceptionFilter().catch(
-      { code: 'P2000', clientVersion: 'test', message: 'SQL with private credentials' },
+      {
+        code: 'P2000',
+        clientVersion: 'test',
+        message: 'SQL with private credentials',
+      },
       host,
     );
     expect(response.status).toHaveBeenCalledWith(500);
@@ -54,13 +72,10 @@ describe('safe error reporting', () => {
 
   it('maps Prisma P2025 to 404 Not Found and P2003 to 400 Bad Request', () => {
     jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => {});
-    const response404: any = { status: jest.fn().mockReturnThis(), json: jest.fn() };
-    const host404: any = {
-      switchToHttp: () => ({
-        getRequest: () => ({ method: 'GET', path: '/api/cameras/missing' }),
-        getResponse: () => response404,
-      }),
-    };
+    const { host: host404, response: response404 } = createMockHost({
+      method: 'GET',
+      path: '/api/cameras/missing',
+    });
     new GlobalExceptionFilter().catch(
       { code: 'P2025', clientVersion: '6.4.1' },
       host404,
@@ -70,13 +85,10 @@ describe('safe error reporting', () => {
       expect.objectContaining({ statusCode: 404, message: 'Record not found' }),
     );
 
-    const response400: any = { status: jest.fn().mockReturnThis(), json: jest.fn() };
-    const host400: any = {
-      switchToHttp: () => ({
-        getRequest: () => ({ method: 'DELETE', path: '/api/users/u1' }),
-        getResponse: () => response400,
-      }),
-    };
+    const { host: host400, response: response400 } = createMockHost({
+      method: 'DELETE',
+      path: '/api/users/u1',
+    });
     new GlobalExceptionFilter().catch(
       { code: 'P2003', clientVersion: '6.4.1' },
       host400,

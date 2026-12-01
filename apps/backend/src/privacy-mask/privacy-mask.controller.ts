@@ -1,14 +1,24 @@
 import {
-  Controller, Get, Post, Delete, Patch,
-  Param, Body, ParseUUIDPipe, UseGuards,
+  Body,
+  Controller,
+  Delete,
+  Get,
+  Param,
+  ParseUUIDPipe,
+  Patch,
+  Post,
+  UseGuards,
 } from '@nestjs/common';
-import { JwtAuthGuard } from '../auth/jwt-auth.guard';
-import { RolesGuard } from '../auth/roles.guard';
-import { Roles } from '../auth/roles.decorator';
+import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Role } from '@prisma/client';
+import { JwtAuthGuard } from '../auth/jwt-auth.guard';
+import { Roles } from '../auth/roles.decorator';
+import { RolesGuard } from '../auth/roles.guard';
+import {
+  CreatePrivacyMaskDto,
+  UpdatePrivacyMaskDto,
+} from './dto/privacy-mask.dto';
 import { PrivacyMaskService } from './privacy-mask.service';
-import { CreatePrivacyMaskDto, UpdatePrivacyMaskDto } from './dto/privacy-mask.dto';
-import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 
 @ApiTags('privacy-masks')
 @ApiBearerAuth()
@@ -47,8 +57,8 @@ export class PrivacyMaskController {
   }
 
   @Delete(':id')
-  @Roles(Role.ADMIN, Role.SECURITY_OPERATOR)
-  @ApiOperation({ summary: 'Delete a privacy mask' })
+  @Roles(Role.ADMIN)
+  @ApiOperation({ summary: 'Delete a privacy mask (ADMIN only)' })
   remove(@Param('id', ParseUUIDPipe) id: string) {
     return this.privacyMaskService.remove(id);
   }

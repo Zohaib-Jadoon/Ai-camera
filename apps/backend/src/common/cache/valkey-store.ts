@@ -91,13 +91,19 @@ export class ValkeyCacheStore extends EventEmitter {
     super();
     const parsed = new URL(cacheUrl);
     if (!['redis:', 'rediss:'].includes(parsed.protocol) || !parsed.hostname) {
-      throw new Error('Invalid CACHE_URL scheme; expected redis:// or rediss://');
+      throw new Error(
+        'Invalid CACHE_URL scheme; expected redis:// or rediss://',
+      );
     }
     this.host = parsed.hostname;
     this.port = parsed.port ? Number(parsed.port) : 6379;
     this.useTls = parsed.protocol === 'rediss:';
-    this.username = parsed.username ? decodeURIComponent(parsed.username) : undefined;
-    this.password = parsed.password ? decodeURIComponent(parsed.password) : undefined;
+    this.username = parsed.username
+      ? decodeURIComponent(parsed.username)
+      : undefined;
+    this.password = parsed.password
+      ? decodeURIComponent(parsed.password)
+      : undefined;
     const rawDb = parsed.pathname.replace('/', '').trim();
     this.dbIndex = rawDb && /^\d+$/.test(rawDb) ? Number(rawDb) : 0;
     this.maxEntries = opts?.maxEntries ?? 1000;
@@ -108,7 +114,11 @@ export class ValkeyCacheStore extends EventEmitter {
     return new Promise((resolve, reject) => {
       let settled = false;
       const socket: net.Socket = this.useTls
-        ? tls.connect({ host: this.host, port: this.port, servername: this.host })
+        ? tls.connect({
+            host: this.host,
+            port: this.port,
+            servername: this.host,
+          })
         : net.createConnection({ host: this.host, port: this.port });
 
       const finish = (err?: Error, replies?: Array<string | number | null>) => {
@@ -128,7 +138,9 @@ export class ValkeyCacheStore extends EventEmitter {
       const batch: string[][] = [];
       if (this.password) {
         batch.push(
-          this.username ? ['AUTH', this.username, this.password] : ['AUTH', this.password],
+          this.username
+            ? ['AUTH', this.username, this.password]
+            : ['AUTH', this.password],
         );
       }
       if (this.dbIndex > 0) batch.push(['SELECT', String(this.dbIndex)]);
@@ -180,10 +192,14 @@ export class ValkeyCacheStore extends EventEmitter {
     return entry.value;
   }
 
-  private setMemory(key: string, value: string | undefined, ttl?: number): true {
+  private setMemory(
+    key: string,
+    value: string | undefined,
+    ttl?: number,
+  ): true {
     if (this.fallback.size >= this.maxEntries && !this.fallback.has(key)) {
-      const oldest = this.fallback.keys().next().value;
-      if (oldest !== undefined) this.fallback.delete(oldest);
+      const oldest = this.fallback.keys().next();
+      if (!oldest.done) this.fallback.delete(oldest.value);
     }
     this.fallback.set(key, {
       value,

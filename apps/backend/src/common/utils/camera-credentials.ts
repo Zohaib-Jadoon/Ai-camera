@@ -1,6 +1,14 @@
-import { BadRequestException, ServiceUnavailableException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'crypto';
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  randomBytes,
+} from 'crypto';
 import * as dns from 'dns/promises';
 import * as net from 'net';
 
@@ -29,7 +37,11 @@ function ipv4ToInt(ip: string): number {
 
 /** Returns true when an IPv4 or IPv6 literal targets loopback, link-local, metadata, or private ranges. */
 export function isBlockedIpAddress(rawIp: string): boolean {
-  const normalized = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
+  const normalized = rawIp
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .split('%')[0];
   if (net.isIPv4(normalized)) {
     const n = ipv4ToInt(normalized);
     return (
@@ -39,14 +51,16 @@ export function isBlockedIpAddress(rawIp: string): boolean {
       (n >>> 16 >= 0xac10 && n >>> 16 <= 0xac1f) || // 172.16.0.0/12 RFC1918
       n >>> 16 === 0xc0a8 || // 192.168.0.0/16 RFC1918
       n >>> 16 === 0xa9fe || // 169.254.0.0/16 link-local & cloud metadata
-      (n >>> 22 === (100 << 2) + 1) // 100.64.0.0/10 CGNAT
+      n >>> 22 === (100 << 2) + 1 // 100.64.0.0/10 CGNAT
     );
   }
   if (net.isIPv6(normalized)) {
     if (normalized === '::' || normalized === '::1') return true;
     const v4DottedMatch = normalized.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
     if (v4DottedMatch) return isBlockedIpAddress(v4DottedMatch[1]);
-    const v4HexMatch = normalized.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    const v4HexMatch = normalized.match(
+      /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/,
+    );
     if (v4HexMatch) {
       const hi = parseInt(v4HexMatch[1], 16);
       const lo = parseInt(v4HexMatch[2], 16);
@@ -62,10 +76,14 @@ export function isBlockedIpAddress(rawIp: string): boolean {
         `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`,
       );
     }
-    if (/^0+(?::0+){0,6}:1$/.test(normalized) || /^0+(?::0+){0,7}$/.test(normalized)) {
+    if (
+      /^0+(?::0+){0,6}:1$/.test(normalized) ||
+      /^0+(?::0+){0,7}$/.test(normalized)
+    ) {
       return true;
     }
-    if (/^fe[89ab][0-9a-f]:/.test(normalized) || normalized.startsWith('fe80:')) return true;
+    if (/^fe[89ab][0-9a-f]:/.test(normalized) || normalized.startsWith('fe80:'))
+      return true;
     if (/^f[cd][0-9a-f]{2}:/.test(normalized)) return true; // fc00::/7 ULA
     if (normalized.startsWith('64:ff9b:')) return true; // NAT64
     return false;
@@ -75,7 +93,11 @@ export function isBlockedIpAddress(rawIp: string): boolean {
 
 /** Rejects loopback, metadata, private CIDR literals, internal Docker service names, and .local/.internal domains. */
 export function isBlockedInternalHost(hostname: string): boolean {
-  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  const host = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '');
   if (!host) return true;
   if (net.isIP(host)) return isBlockedIpAddress(host);
   if (
@@ -97,7 +119,11 @@ export function validateSafeNetworkUrl(
   errorMessage: string,
 ): URL {
   try {
-    if (typeof value !== 'string' || value.length > 4096 || /[\r\n\0]/.test(value)) {
+    if (
+      typeof value !== 'string' ||
+      value.length > 4096 ||
+      /[\r\n\0]/.test(value)
+    ) {
       throw new Error();
     }
     const url = new URL(value);
@@ -126,7 +152,9 @@ export async function assertResolvedHostSafe(hostname: string): Promise<void> {
     throw new BadRequestException('Target host could not be resolved');
   }
   if (!records.length || records.some((r) => isBlockedIpAddress(r.address))) {
-    throw new BadRequestException('Target host resolved to a restricted address');
+    throw new BadRequestException(
+      'Target host resolved to a restricted address',
+    );
   }
 }
 
@@ -167,19 +195,35 @@ export class CameraCredentials {
 
   constructor(config: ConfigService) {
     this.keyId = config.get<string>('CAMERA_ENCRYPTION_KEY_ID', 'primary');
-    if (!/^[a-zA-Z0-9_-]{1,40}$/.test(this.keyId)) throw new Error('Invalid CAMERA_ENCRYPTION_KEY_ID');
+    if (!/^[a-zA-Z0-9_-]{1,40}$/.test(this.keyId))
+      throw new Error('Invalid CAMERA_ENCRYPTION_KEY_ID');
     const current = config.getOrThrow<string>('CAMERA_ENCRYPTION_KEY');
-    const previous = JSON.parse(config.get<string>('CAMERA_ENCRYPTION_PREVIOUS_KEYS') || '{}');
-    if (!previous || typeof previous !== 'object' || Array.isArray(previous)) throw new Error('Invalid camera key ring');
-    const configured: Record<string, unknown> = { ...previous, [this.keyId]: current };
-    this.keys = Object.create(null);
+    const previous = JSON.parse(
+      config.get<string>('CAMERA_ENCRYPTION_PREVIOUS_KEYS') || '{}',
+    ) as unknown;
+    if (!previous || typeof previous !== 'object' || Array.isArray(previous)) {
+      throw new Error('Invalid camera key ring');
+    }
+    const configured: Record<string, unknown> = {
+      ...(previous as Record<string, unknown>),
+      [this.keyId]: current,
+    };
+    this.keys = Object.create(null) as Record<string, Buffer>;
     for (const [id, value] of Object.entries(configured)) {
-      if (!/^[a-zA-Z0-9_-]{1,40}$/.test(id) || typeof value !== 'string' || !/^[a-fA-F0-9]{64}$/.test(value)) {
-        throw new Error('Camera encryption keys must be 32-byte hex values with valid IDs');
+      if (
+        !/^[a-zA-Z0-9_-]{1,40}$/.test(id) ||
+        typeof value !== 'string' ||
+        !/^[a-fA-F0-9]{64}$/.test(value)
+      ) {
+        throw new Error(
+          'Camera encryption keys must be 32-byte hex values with valid IDs',
+        );
       }
       this.keys[id] = Buffer.from(value, 'hex');
     }
-    if (config.get<string>('ALLOW_LEGACY_CAMERA_CREDENTIALS', 'true') === 'true') {
+    if (
+      config.get<string>('ALLOW_LEGACY_CAMERA_CREDENTIALS', 'true') === 'true'
+    ) {
       this.legacySecret = config.getOrThrow<string>('JWT_SECRET');
     }
   }
@@ -189,8 +233,17 @@ export class CameraCredentials {
     const iv = randomBytes(12);
     const cipher = createCipheriv('aes-256-gcm', this.keys[this.keyId], iv);
     cipher.setAAD(Buffer.from(`madad-camera:v2:${this.keyId}`));
-    const encrypted = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
-    return ['v2', this.keyId, iv.toString('hex'), cipher.getAuthTag().toString('hex'), encrypted.toString('hex')].join(':');
+    const encrypted = Buffer.concat([
+      cipher.update(value, 'utf8'),
+      cipher.final(),
+    ]);
+    return [
+      'v2',
+      this.keyId,
+      iv.toString('hex'),
+      cipher.getAuthTag().toString('hex'),
+      encrypted.toString('hex'),
+    ].join(':');
   }
 
   decrypt(value: string): string {
@@ -198,24 +251,53 @@ export class CameraCredentials {
       let plain: string;
       if (value.startsWith('v2:')) {
         const [version, id, iv, tag, encrypted, extra] = value.split(':');
-        if (extra !== undefined || !this.keys[id] || !/^[a-f0-9]{24}$/.test(iv) ||
-            !/^[a-f0-9]{32}$/.test(tag) || !/^(?:[a-f0-9]{2})+$/.test(encrypted)) throw new Error();
-        const decipher = createDecipheriv('aes-256-gcm', this.keys[id], Buffer.from(iv, 'hex'));
+        if (
+          extra !== undefined ||
+          !this.keys[id] ||
+          !/^[a-f0-9]{24}$/.test(iv) ||
+          !/^[a-f0-9]{32}$/.test(tag) ||
+          !/^(?:[a-f0-9]{2})+$/.test(encrypted)
+        )
+          throw new Error();
+        const decipher = createDecipheriv(
+          'aes-256-gcm',
+          this.keys[id],
+          Buffer.from(iv, 'hex'),
+        );
         decipher.setAAD(Buffer.from(`madad-camera:${version}:${id}`));
         decipher.setAuthTag(Buffer.from(tag, 'hex'));
-        plain = Buffer.concat([decipher.update(Buffer.from(encrypted, 'hex')), decipher.final()]).toString('utf8');
+        plain = Buffer.concat([
+          decipher.update(Buffer.from(encrypted, 'hex')),
+          decipher.final(),
+        ]).toString('utf8');
       } else if (this.legacySecret) {
         if (/^rtsps?:\/\//.test(value)) plain = value;
         else {
           const [iv, encrypted, extra] = value.split(':');
-          if (extra !== undefined || !/^[a-f0-9]{32}$/.test(iv) || !/^(?:[a-f0-9]{32})+$/.test(encrypted)) throw new Error();
+          if (
+            extra !== undefined ||
+            !/^[a-f0-9]{32}$/.test(iv) ||
+            !/^(?:[a-f0-9]{32})+$/.test(encrypted)
+          )
+            throw new Error();
           const key = createHash('sha256').update(this.legacySecret).digest();
-          const decipher = createDecipheriv('aes-256-cbc', key, Buffer.from(iv, 'hex'));
-          plain = Buffer.concat([decipher.update(Buffer.from(encrypted, 'hex')), decipher.final()]).toString('utf8');
+          const decipher = createDecipheriv(
+            'aes-256-cbc',
+            key,
+            Buffer.from(iv, 'hex'),
+          );
+          plain = Buffer.concat([
+            decipher.update(Buffer.from(encrypted, 'hex')),
+            decipher.final(),
+          ]).toString('utf8');
         }
       } else throw new Error();
       validateCameraUrl(plain);
       return plain;
-    } catch { throw new ServiceUnavailableException('Camera credentials are unavailable; verify the encryption key configuration'); }
+    } catch {
+      throw new ServiceUnavailableException(
+        'Camera credentials are unavailable; verify the encryption key configuration',
+      );
+    }
   }
 }

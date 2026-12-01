@@ -1,4 +1,12 @@
-import { IsNumber, IsOptional, IsString, IsUUID, Max, MaxLength, Min } from 'class-validator';
+import {
+  IsNumber,
+  IsOptional,
+  IsString,
+  IsUUID,
+  Max,
+  MaxLength,
+  Min,
+} from 'class-validator';
 import { OmitType, PartialType } from '@nestjs/swagger';
 
 export class CreatePrivacyMaskDto {
@@ -31,4 +39,6 @@ export class CreatePrivacyMaskDto {
   height: number;
 }
 
-export class UpdatePrivacyMaskDto extends PartialType(OmitType(CreatePrivacyMaskDto, ['camera_id'] as const)) {}
+export class UpdatePrivacyMaskDto extends PartialType(
+  OmitType(CreatePrivacyMaskDto, ['camera_id'] as const),
+) {}

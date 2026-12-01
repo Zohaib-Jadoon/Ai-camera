@@ -1,5 +1,6 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { spawn } from 'child_process';
+import { validateCameraUrl } from '../common/utils/camera-credentials';
 
 @Injectable()
 export class StreamingService {
@@ -12,6 +13,15 @@ export class StreamingService {
   testRtspConnection(
     rtspUrl: string,
   ): Promise<{ success: boolean; message: string }> {
+    try {
+      validateCameraUrl(rtspUrl);
+    } catch (err) {
+      return Promise.reject(
+        err instanceof Error
+          ? err
+          : new BadRequestException('Invalid RTSP URL'),
+      );
+    }
     return new Promise((resolve) => {
       const probe = spawn('ffprobe', [
         '-v',
@@ -57,8 +67,7 @@ export class StreamingService {
         );
         resolve({
           success: false,
-          message:
-            'Stream verification unavailable: ffprobe could not start.',
+          message: 'Stream verification unavailable: ffprobe could not start.',
         });
       });
     });

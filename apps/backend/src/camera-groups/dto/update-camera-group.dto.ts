@@ -1,7 +1,4 @@
-import { IsString, IsOptional, IsArray } from 'class-validator';
+import { PartialType } from '@nestjs/swagger';
+import { CreateCameraGroupDto } from './create-camera-group.dto';
 
-export class UpdateCameraGroupDto {
-  @IsString() @IsOptional() name?: string;
-  @IsString() @IsOptional() location?: string;
-  @IsArray() @IsOptional() cameraIds?: string[];
-}
+export class UpdateCameraGroupDto extends PartialType(CreateCameraGroupDto) {}

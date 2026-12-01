@@ -1,8 +1,19 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, UnauthorizedException } from '@nestjs/common';
 import { PassportStrategy } from '@nestjs/passport';
 import { Strategy, VerifyCallback } from 'passport-google-oauth20';
 import { ConfigService } from '@nestjs/config';
 import { AuthService } from './auth.service';
+
+export interface GoogleOAuthProfile {
+  id?: string;
+  displayName?: string;
+  emails?: Array<{ value?: string; verified?: boolean }>;
+  photos?: Array<{ value?: string }>;
+  _json?: {
+    email?: string;
+    email_verified?: boolean;
+  };
+}
 
 @Injectable()
 export class GoogleStrategy extends PassportStrategy(Strategy, 'google') {
@@ -10,18 +21,18 @@ export class GoogleStrategy extends PassportStrategy(Strategy, 'google') {
 
   constructor(
     config: ConfigService,
-    private authService: AuthService,
+    private readonly authService: AuthService,
   ) {
     const clientID = config.get<string>('GOOGLE_CLIENT_ID') || 'DISABLED';
-    const clientSecret = config.get<string>('GOOGLE_CLIENT_SECRET') || 'DISABLED';
+    const clientSecret =
+      config.get<string>('GOOGLE_CLIENT_SECRET') || 'DISABLED';
     const callbackURL = config.get<string>(
       'GOOGLE_CALLBACK_URL',
       'http://localhost:3001/api/auth/google/callback',
     );
 
-    // passport-google-oauth20 will throw if clientID is empty-string; using the
-    // sentinel 'DISABLED' prevents the crash while the strategy is registered
-    // but inactive. The controller guards handle the rest.
+    // passport-google-oauth20 throws if clientID is empty-string; sentinel keeps
+    // strategy registered without crashing when Google OAuth is unconfigured.
     super({ clientID, clientSecret, callbackURL, scope: ['email', 'profile'] });
 
     if (clientID === 'DISABLED') {
@@ -35,19 +46,45 @@ export class GoogleStrategy extends PassportStrategy(Strategy, 'google') {
   async validate(
     _accessToken: string,
     _refreshToken: string,
-    profile: any,
+    profile: GoogleOAuthProfile,
     done: VerifyCallback,
   ): Promise<void> {
-    const { id, displayName, emails, photos } = profile;
-    const email = emails?.[0]?.value;
-    const avatar_url = photos?.[0]?.value;
+    const email = profile?.emails?.[0]?.value ?? profile?._json?.email;
+    const avatarUrl = profile?.photos?.[0]?.value;
+    const jsonVerified = profile?._json?.email_verified;
+    const listVerified = profile?.emails?.[0]?.verified;
+
+    if (!profile?.id || typeof email !== 'string' || !email.trim()) {
+      done(
+        new UnauthorizedException('Google account did not provide an email'),
+        false,
+      );
+      return;
+    }
+
+    // Require verified email; reject explicitly when email_verified === false
+    // or when _json metadata is present without email_verified === true.
+    const isVerified =
+      jsonVerified === true ||
+      (jsonVerified !== false &&
+        listVerified !== false &&
+        (profile._json === undefined || listVerified === true));
+
+    if (!isVerified) {
+      done(
+        new UnauthorizedException('Google account email must be verified'),
+        false,
+      );
+      return;
+    }
 
     try {
       const authResult = await this.authService.loginWithGoogle({
-        googleId: id,
-        name: displayName,
+        googleId: profile.id,
+        name: profile.displayName?.trim() || email.trim(),
         email,
-        avatar_url,
+        avatar_url: avatarUrl,
+        emailVerified: true,
       });
       done(null, authResult);
     } catch (err) {

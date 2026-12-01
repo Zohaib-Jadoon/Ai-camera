@@ -1,52 +1,115 @@
 import {
+  CallHandler,
+  ExecutionContext,
+  HttpException,
   Injectable,
   NestInterceptor,
-  ExecutionContext,
-  CallHandler,
 } from '@nestjs/common';
+import { Request } from 'express';
 import { Observable } from 'rxjs';
 import { tap } from 'rxjs/operators';
-import { AuditService } from './audit.service';
+import { AuditService, sanitizeAuditDetails } from './audit.service';
+
+interface AuditableRequest extends Request {
+  user?: {
+    sub?: string;
+    id?: string;
+  };
+}
+
+const ACTION_MAP: Record<string, string> = {
+  POST: 'created',
+  PUT: 'updated',
+  PATCH: 'updated',
+  DELETE: 'deleted',
+};
+
+function sanitizeErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : 'Request failed';
+  return raw
+    .replace(
+      /\b([a-z][a-z0-9+.-]*):\/\/([^/\s@]+)@([^\s]+)/gi,
+      '$1://[redacted]@$3',
+    )
+    .slice(0, 250);
+}
 
 @Injectable()
 export class AuditInterceptor implements NestInterceptor {
   constructor(private readonly auditService: AuditService) {}
 
-  intercept(context: ExecutionContext, next: CallHandler): Observable<any> {
-    const request = context.switchToHttp().getRequest();
-    const method = request.method;
+  intercept(
+    context: ExecutionContext,
+    next: CallHandler<unknown>,
+  ): Observable<unknown> {
+    const request = context.switchToHttp().getRequest<AuditableRequest>();
+    const method = request.method?.toUpperCase() ?? '';
+    const mappedAction = ACTION_MAP[method];
 
-    if (!['POST', 'PATCH', 'DELETE'].includes(method)) {
+    if (!mappedAction) {
       return next.handle();
     }
 
-    const user = request.user;
-    const userId = user?.sub || user?.id;
+    const userId = request.user?.sub || request.user?.id;
     const ip = request.ip;
-
     const controllerName = context.getClass().name;
     const resource = controllerName.replace('Controller', '');
+    const baseAction = `${resource.toLowerCase()}.${mappedAction}`;
+    const paramId =
+      typeof request.params?.id === 'string' ? request.params.id : undefined;
+    const sanitizedBody = sanitizeAuditDetails(request.body);
 
-    const actionMap: Record<string, string> = {
-      POST: 'created',
-      PATCH: 'updated',
-      DELETE: 'deleted',
+    const baseDetails: Record<string, unknown> = {
+      path: request.path,
+      method,
+      ...(sanitizedBody &&
+      typeof sanitizedBody === 'object' &&
+      !Array.isArray(sanitizedBody) &&
+      Object.keys(sanitizedBody).length > 0
+        ? { body: sanitizedBody }
+        : {}),
     };
-    const action = `${resource.toLowerCase()}.${actionMap[method]}`;
 
     return next.handle().pipe(
-      tap((result) => {
-        const resourceId = result?.id;
-        this.auditService
-          .log({
-            user_id: userId,
-            action,
-            resource,
-            resource_id: resourceId,
-            ip_address: ip,
-            details: { path: request.path, method },
-          })
-          .catch(() => {});
+      tap({
+        next: (result: unknown) => {
+          const resultId =
+            result &&
+            typeof result === 'object' &&
+            'id' in result &&
+            typeof (result as { id?: unknown }).id === 'string'
+              ? (result as { id: string }).id
+              : paramId;
+          this.auditService
+            .log({
+              user_id: userId,
+              action: baseAction,
+              resource,
+              resource_id: resultId,
+              ip_address: ip,
+              details: { ...baseDetails, outcome: 'success' },
+            })
+            .catch(() => {});
+        },
+        error: (err: unknown) => {
+          const statusCode =
+            err instanceof HttpException ? err.getStatus() : 500;
+          this.auditService
+            .log({
+              user_id: userId,
+              action: `${baseAction}.failed`,
+              resource,
+              resource_id: paramId,
+              ip_address: ip,
+              details: {
+                ...baseDetails,
+                outcome: 'failed',
+                statusCode,
+                error: sanitizeErrorMessage(err),
+              },
+            })
+            .catch(() => {});
+        },
       }),
     );
   }

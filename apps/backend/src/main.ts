@@ -44,8 +44,10 @@ async function bootstrap() {
           fontSrc: ["'self'"],
           frameSrc: ["'none'"],
           objectSrc: ["'none'"],
-          upgradeInsecureRequests: isProduction ? [] : null,
-        } as any,
+          ...(isProduction
+            ? { upgradeInsecureRequests: [] }
+            : { upgradeInsecureRequests: null }),
+        },
       },
       hsts: isProduction
         ? { maxAge: 31_536_000, includeSubDomains: true, preload: true }
@@ -64,7 +66,9 @@ async function bootstrap() {
   const corsOrigin = configService.get<string>('CORS_ORIGIN', '*');
   const trimmedCors = corsOrigin.trim();
   if (isProduction && (trimmedCors === '*' || !trimmedCors)) {
-    throw new Error('CORS_ORIGIN must explicitly list allowed origins in production');
+    throw new Error(
+      'CORS_ORIGIN must explicitly list allowed origins in production',
+    );
   }
   const allowedOrigins =
     trimmedCors === '*'
@@ -115,4 +119,4 @@ async function bootstrap() {
   logger.log(`Madad Vision AI Backend running on port ${port}`);
 }
 
-bootstrap();
+void bootstrap();

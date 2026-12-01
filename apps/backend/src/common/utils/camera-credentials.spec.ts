@@ -93,20 +93,24 @@ describe('camera credential protection', () => {
   });
 
   it('accepts valid public/domain rtsp and webhook URLs while blocking SSRF webhooks', () => {
-    expect(validateCameraUrl('rtsp://cam.example.com:554/stream1').hostname).toBe(
-      'cam.example.com',
-    );
+    expect(
+      validateCameraUrl('rtsp://cam.example.com:554/stream1').hostname,
+    ).toBe('cam.example.com');
     expect(validateWebhookUrl('https://hooks.example.com/madad').hostname).toBe(
       'hooks.example.com',
     );
     expect(() => validateWebhookUrl('http://169.254.169.254/latest')).toThrow();
-    expect(() => validateWebhookUrl('http://127.0.0.1:3001/internal')).toThrow();
+    expect(() =>
+      validateWebhookUrl('http://127.0.0.1:3001/internal'),
+    ).toThrow();
     expect(() => validateWebhookUrl('http://postgres:5432')).toThrow();
   });
 
   it('never returns credentials or path/query tokens in the display URL', () => {
     expect(redactRtsp(url)).toBe('rtsp://example.invalid:554/[hidden]');
-    expect(redactRtsp('unparseable-private-secret')).toBe('[stream configured]');
+    expect(redactRtsp('unparseable-private-secret')).toBe(
+      '[stream configured]',
+    );
   });
 
   it('requires a separate valid encryption key', () => {

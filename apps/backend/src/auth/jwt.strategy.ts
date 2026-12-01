@@ -4,6 +4,12 @@ import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../prisma/prisma.service';
 
+interface JwtTokenPayload {
+  sub?: unknown;
+  email?: unknown;
+  role?: unknown;
+}
+
 /**
  * JWT Strategy — validates access tokens from the Authorization header.
  *
@@ -12,14 +18,13 @@ import { PrismaService } from '../prisma/prisma.service';
  *   - req.user.sub   → user ID (UUID)
  *   - req.user.email → user email
  *   - req.user.role  → user role (ADMIN | SECURITY_OPERATOR | VIEWER)
- *
- * NOTE: Previously this returned `{ userId: payload.sub }` which caused
- * a silent undefined bug in AuthController.logout (used req.user.sub).
- * Now `sub` is always present on req.user.
  */
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy) {
-  constructor(config: ConfigService, private readonly prisma: PrismaService) {
+  constructor(
+    config: ConfigService,
+    private readonly prisma: PrismaService,
+  ) {
     super({
       jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
       ignoreExpiration: false,
@@ -27,7 +32,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     });
   }
 
-  async validate(payload: any) {
+  async validate(payload: JwtTokenPayload) {
     if (typeof payload.sub !== 'string' || !payload.sub) {
       throw new UnauthorizedException('Invalid session');
     }
@@ -35,7 +40,9 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       where: { id: payload.sub },
       select: { id: true, email: true, role: true, isActive: true },
     });
-    if (!user?.isActive) throw new UnauthorizedException('Invalid session');
+    if (!user?.isActive) {
+      throw new UnauthorizedException('Invalid session');
+    }
     return {
       sub: user.id,
       email: user.email,

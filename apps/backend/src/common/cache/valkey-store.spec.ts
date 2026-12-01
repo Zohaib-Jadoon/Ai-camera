@@ -4,7 +4,9 @@ import { ValkeyCacheStore } from './valkey-store';
 describe('ValkeyCacheStore resilience', () => {
   it('falls back cleanly within timeout when Valkey is unreachable', async () => {
     const server = net.createServer();
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', resolve),
+    );
     const { port } = server.address() as net.AddressInfo;
     // Close immediately so port actively refuses connections without waiting 2s
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -27,7 +29,9 @@ describe('ValkeyCacheStore resilience', () => {
       sockets.push(sock);
       // Intentionally swallow bytes without responding to simulate timeout
     });
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', resolve),
+    );
     const { port } = server.address() as net.AddressInfo;
 
     try {

@@ -19,14 +19,18 @@ import { ConfigModule, ConfigService } from '@nestjs/config';
     PassportModule,
     JwtModule.registerAsync({
       imports: [ConfigModule],
-      useFactory: (config: ConfigService) => ({
-        secret: config.getOrThrow<string>('JWT_SECRET'),
-        signOptions: {
-          expiresIn: (config.get<string>('JWT_EXPIRES_IN') ||
-            config.get<string>('JWT_EXPIRY') ||
-            '15m') as any,
-        },
-      }),
+      useFactory: (config: ConfigService) => {
+        const expiresIn =
+          config.get<string>('JWT_EXPIRES_IN') ||
+          config.get<string>('JWT_EXPIRY') ||
+          '15m';
+        return {
+          secret: config.getOrThrow<string>('JWT_SECRET'),
+          signOptions: {
+            expiresIn: expiresIn as `${number}${'s' | 'm' | 'h' | 'd'}`,
+          },
+        };
+      },
       inject: [ConfigService],
     }),
   ],

@@ -15,7 +15,9 @@ export class RolesGuard implements CanActivate {
     if (!requiredRoles) {
       return true;
     }
-    const { user } = context.switchToHttp().getRequest();
+    const { user } = context
+      .switchToHttp()
+      .getRequest<{ user?: { role?: Role } }>();
     // If no user (unauthenticated request or WebSocket without JWT), deny access
     if (!user) return false;
     return requiredRoles.some((role) => user.role === role);

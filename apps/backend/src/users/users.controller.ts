@@ -1,22 +1,33 @@
 import {
-  Controller,
-  Get,
-  Post,
-  Patch,
-  Delete,
   Body,
-  Param,
-  UseGuards,
-  Req,
+  Controller,
+  Delete,
   ForbiddenException,
+  Get,
   NotFoundException,
+  Param,
+  Patch,
+  Post,
+  Req,
+  UseGuards,
 } from '@nestjs/common';
-import { UsersService } from './users.service';
-import { JwtAuthGuard } from '../auth/jwt-auth.guard';
-import { RolesGuard } from '../auth/roles.guard';
-import { Roles } from '../auth/roles.decorator';
+import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Role } from '@prisma/client';
-import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
+import * as crypto from 'crypto';
+import { JwtAuthGuard } from '../auth/jwt-auth.guard';
+import { Roles } from '../auth/roles.decorator';
+import { RolesGuard } from '../auth/roles.guard';
+import { InviteUserDto } from './dto/invite-user.dto';
+import { ToggleUserActiveDto, UpdateUserDto } from './dto/update-user.dto';
+import { SafeUser, UsersService } from './users.service';
+
+export interface AuthenticatedUserRequest {
+  user: {
+    sub: string;
+    email: string;
+    role: Role;
+  };
+}
 
 @ApiTags('users')
 @ApiBearerAuth()
@@ -28,26 +39,24 @@ export class UsersController {
   @Get()
   @Roles(Role.ADMIN)
   @ApiOperation({ summary: 'List all users (ADMIN only)' })
-  findAll() {
+  findAll(): Promise<SafeUser[]> {
     return this.usersService.findAll();
   }
 
   /**
    * ADMIN can invite a new user (pre-set role/name/email).
-   * A random password is set; user should reset via forgot-password flow.
+   * When password is omitted, a random secret is set; user resets via forgot-password.
    */
   @Post()
   @Roles(Role.ADMIN)
   @ApiOperation({ summary: 'Invite / create a user (ADMIN only)' })
-  async invite(
-    @Body() body: { name: string; email: string; role?: Role; password?: string },
-  ) {
-    const password = body.password ?? Math.random().toString(36).slice(-10) + 'Aa1!';
+  invite(@Body() dto: InviteUserDto): Promise<SafeUser> {
+    const password = dto.password ?? crypto.randomBytes(32).toString('hex');
     return this.usersService.create({
-      name: body.name,
-      email: body.email,
+      name: dto.name,
+      email: dto.email,
       password,
-      role: body.role ?? Role.VIEWER,
+      role: dto.role ?? Role.VIEWER,
     });
   }
 
@@ -57,21 +66,28 @@ export class UsersController {
    */
   @Get(':id')
   @ApiOperation({ summary: 'Get user by ID (self or ADMIN)' })
-  findOne(@Param('id') id: string, @Req() req: any) {
+  async findOne(
+    @Param('id') id: string,
+    @Req() req: AuthenticatedUserRequest,
+  ): Promise<SafeUser> {
     const requestingUser = req.user;
     if (requestingUser.sub !== id && requestingUser.role !== Role.ADMIN) {
       throw new ForbiddenException('You may only access your own profile');
     }
-    return this.usersService.findById(id);
+    const user = await this.usersService.findById(id);
+    if (!user) {
+      throw new NotFoundException('User not found');
+    }
+    return user;
   }
 
   @Patch(':id')
   @ApiOperation({ summary: 'Update user profile (self) or any user (ADMIN)' })
-  async update(
+  update(
     @Param('id') id: string,
-    @Req() req: any,
-    @Body() body: { name?: string; email?: string; role?: Role; isActive?: boolean; avatar_url?: string },
-  ) {
+    @Req() req: AuthenticatedUserRequest,
+    @Body() dto: UpdateUserDto,
+  ): Promise<SafeUser> {
     const requestingUser = req.user;
     const isSelf = requestingUser.sub === id;
     const isAdmin = requestingUser.role === Role.ADMIN;
@@ -80,29 +96,49 @@ export class UsersController {
       throw new ForbiddenException('You may only edit your own profile');
     }
 
-    // Non-admins cannot change role or isActive
-    if (!isAdmin) {
-      delete body.role;
-      delete body.isActive;
+    if (!isAdmin && (dto.role !== undefined || dto.isActive !== undefined)) {
+      throw new ForbiddenException(
+        'Only administrators can change roles or account status',
+      );
     }
 
-    return this.usersService.update(id, body);
+    if (isSelf && dto.isActive === false) {
+      throw new ForbiddenException('You cannot deactivate your own account');
+    }
+
+    return this.usersService.update(id, {
+      ...(dto.name !== undefined ? { name: dto.name } : {}),
+      ...(isAdmin && dto.role !== undefined ? { role: dto.role } : {}),
+      ...(isAdmin && dto.isActive !== undefined
+        ? { isActive: dto.isActive }
+        : {}),
+    });
   }
 
   @Patch(':id/activate')
   @Roles(Role.ADMIN)
   @ApiOperation({ summary: 'Activate or deactivate a user (ADMIN only)' })
-  async toggleActive(
+  toggleActive(
     @Param('id') id: string,
-    @Body() body: { isActive: boolean },
-  ) {
-    return this.usersService.update(id, { isActive: body.isActive });
+    @Req() req: AuthenticatedUserRequest,
+    @Body() dto: ToggleUserActiveDto,
+  ): Promise<SafeUser> {
+    if (req.user.sub === id && dto.isActive === false) {
+      throw new ForbiddenException('You cannot deactivate your own account');
+    }
+    return this.usersService.update(id, { isActive: dto.isActive });
   }
 
   @Delete(':id')
   @Roles(Role.ADMIN)
   @ApiOperation({ summary: 'Delete user (ADMIN only)' })
-  remove(@Param('id') id: string) {
+  remove(
+    @Param('id') id: string,
+    @Req() req: AuthenticatedUserRequest,
+  ): Promise<SafeUser> {
+    if (req.user.sub === id) {
+      throw new ForbiddenException('You cannot delete your own account');
+    }
     return this.usersService.remove(id);
   }
 }

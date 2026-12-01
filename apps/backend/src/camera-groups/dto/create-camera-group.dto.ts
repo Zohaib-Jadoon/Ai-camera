@@ -1,7 +1,25 @@
-import { IsString, IsOptional, IsArray } from 'class-validator';
+import {
+  IsArray,
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+  IsUUID,
+  MaxLength,
+} from 'class-validator';
 
 export class CreateCameraGroupDto {
-  @IsString() name: string;
-  @IsString() @IsOptional() location?: string;
-  @IsArray() @IsOptional() cameraIds?: string[];
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(120)
+  name: string;
+
+  @IsString()
+  @IsOptional()
+  @MaxLength(200)
+  location?: string;
+
+  @IsArray()
+  @IsUUID('4', { each: true })
+  @IsOptional()
+  cameraIds?: string[];
 }

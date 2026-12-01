@@ -1,3 +1,4 @@
+import { BadRequestException } from '@nestjs/common';
 import { EventEmitter } from 'events';
 import { spawn } from 'child_process';
 import { StreamingService } from './streaming.service';
@@ -11,7 +12,7 @@ describe('truthful stream probing', () => {
       stderr: Object.assign(new EventEmitter(), { resume: jest.fn() }),
       kill: jest.fn(),
     });
-    (spawn as jest.Mock).mockReturnValue(child);
+    (spawn as jest.Mock).mockClear().mockReturnValue(child);
   });
 
   it('reports missing ffprobe as failure without exposing credentials', async () => {
@@ -50,4 +51,18 @@ describe('truthful stream probing', () => {
     child.emit('close', 0);
     await expect(result).resolves.toMatchObject({ success: true });
   });
+
+  it.each([
+    'rtsp://127.0.0.1:554/stream',
+    'rtsp://169.254.169.254/latest/meta-data',
+    'http://example.com/stream',
+  ])(
+    'blocks SSRF or invalid stream URLs before spawning ffprobe: %s',
+    async (url) => {
+      await expect(
+        new StreamingService().testRtspConnection(url),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(spawn).not.toHaveBeenCalled();
+    },
+  );
 });

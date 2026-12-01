@@ -1,33 +1,44 @@
 import {
-  Controller,
-  Post,
   Body,
+  Controller,
   Get,
-  UseGuards,
+  HttpCode,
+  HttpStatus,
+  Post,
   Req,
   Res,
   UnauthorizedException,
-  HttpCode,
-  HttpStatus,
+  UseGuards,
 } from '@nestjs/common';
-import { AuthService } from './auth.service';
-import { LoginDto } from './dto/login.dto';
-import { RegisterDto } from './dto/register.dto';
-import { RefreshTokenDto } from './dto/refresh-token.dto';
-import { ForgotPasswordDto } from './dto/forgot-password.dto';
-import { ResetPasswordDto } from './dto/reset-password.dto';
-import { JwtAuthGuard } from './jwt-auth.guard';
-import { Public } from './public.decorator';
-import { Throttle } from '@nestjs/throttler';
-import { AuthGuard } from '@nestjs/passport';
 import { ConfigService } from '@nestjs/config';
-import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
+import { AuthGuard } from '@nestjs/passport';
+import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
+import { Response } from 'express';
+import { AuthLoginResponse, AuthService } from './auth.service';
+import { ForgotPasswordDto } from './dto/forgot-password.dto';
+import { LoginDto } from './dto/login.dto';
+import { LogoutDto } from './dto/logout.dto';
+import { OAuthExchangeDto } from './dto/oauth-exchange.dto';
+import { RefreshTokenDto } from './dto/refresh-token.dto';
+import { RegisterDto } from './dto/register.dto';
+import { ResetPasswordDto } from './dto/reset-password.dto';
+import { Public } from './public.decorator';
+
+interface AuthenticatedRequest {
+  user: {
+    sub: string;
+    email: string;
+    role: string;
+  };
+}
+
+interface OAuthCallbackRequest {
+  user: AuthLoginResponse;
+}
 
 /**
- * Fix 3: Auth endpoints have per-route throttling stricter than the global 100/60s.
- * - login & register: 5 attempts / 60s per IP — prevents brute-force
- * - refresh: 10 attempts / 60s per IP
- * - logout & me: inherit global 100/60s (no override needed)
+ * Auth endpoints apply stricter per-route throttling than the global 100/60s limit.
  */
 @ApiTags('auth')
 @Controller('auth')
@@ -48,24 +59,36 @@ export class AuthController {
   @Get('google/callback')
   @Public()
   @UseGuards(AuthGuard('google'))
-  @ApiOperation({ summary: 'Google OAuth callback — redirects to web app with token' })
-  async googleCallback(@Req() req: any, @Res() res: any) {
-    const authResult = req.user; // set by GoogleStrategy.validate()
-    const webUrl = this.configService.get<string>('WEB_URL', 'http://localhost:3000');
-    // Pass tokens via query params so the Next.js page can pick them up
-    const params = new URLSearchParams({
-      access_token: authResult.access_token,
-      refresh_token: authResult.refresh_token,
-      user: JSON.stringify(authResult.user),
-    });
+  @ApiOperation({
+    summary: 'Google OAuth callback — redirects to web app with one-time code',
+  })
+  async googleCallback(@Req() req: OAuthCallbackRequest, @Res() res: Response) {
+    const authResult = req.user;
+    const webUrl = this.configService.get<string>(
+      'WEB_URL',
+      'http://localhost:3000',
+    );
+    const code = await this.authService.issueOAuthCode(authResult);
+    const params = new URLSearchParams({ code });
     return res.redirect(`${webUrl}/auth/callback?${params.toString()}`);
+  }
+
+  @Post('oauth/exchange')
+  @Public()
+  @Throttle({ default: { ttl: 60000, limit: 10 } })
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Exchange a single-use OAuth code for session tokens',
+  })
+  exchangeOAuthCode(@Body() dto: OAuthExchangeDto): Promise<AuthLoginResponse> {
+    return this.authService.exchangeOAuthCode(dto.code);
   }
 
   @Post('login')
   @Public()
   @Throttle({ default: { ttl: 60000, limit: 5 } })
   @ApiOperation({ summary: 'Login with email and password (5 req/min per IP)' })
-  async login(@Body() req: LoginDto) {
+  async login(@Body() req: LoginDto): Promise<AuthLoginResponse> {
     const user = await this.authService.validateUser(req.email, req.password);
     if (!user) {
       throw new UnauthorizedException('Invalid email or password');
@@ -77,15 +100,17 @@ export class AuthController {
   @Public()
   @Throttle({ default: { ttl: 60000, limit: 5 } })
   @ApiOperation({ summary: 'Register a new user account (5 req/min per IP)' })
-  async register(@Body() req: RegisterDto) {
+  register(@Body() req: RegisterDto): Promise<AuthLoginResponse> {
     return this.authService.register(req);
   }
 
   @Post('refresh')
   @Public()
   @Throttle({ default: { ttl: 60000, limit: 10 } })
-  @ApiOperation({ summary: 'Refresh access token using refresh token (10 req/min per IP)' })
-  async refresh(@Body() req: RefreshTokenDto) {
+  @ApiOperation({
+    summary: 'Refresh access token using refresh token (10 req/min per IP)',
+  })
+  refresh(@Body() req: RefreshTokenDto): Promise<AuthLoginResponse> {
     return this.authService.refreshTokens(req.refresh_token);
   }
 
@@ -94,7 +119,7 @@ export class AuthController {
   @Throttle({ default: { ttl: 60000, limit: 3 } })
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Request a password reset email' })
-  async forgotPassword(@Body() dto: ForgotPasswordDto) {
+  forgotPassword(@Body() dto: ForgotPasswordDto) {
     return this.authService.forgotPassword(dto.email);
   }
 
@@ -103,21 +128,21 @@ export class AuthController {
   @Throttle({ default: { ttl: 60000, limit: 5 } })
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Reset password using token from email' })
-  async resetPassword(@Body() dto: ResetPasswordDto) {
+  resetPassword(@Body() dto: ResetPasswordDto) {
     return this.authService.resetPassword(dto.token, dto.password);
   }
 
   @Post('logout')
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Logout and invalidate refresh tokens' })
-  async logout(@Req() req: any) {
-    return this.authService.logout(req.user.sub);
+  logout(@Req() req: AuthenticatedRequest, @Body() dto?: LogoutDto) {
+    return this.authService.logout(req.user.sub, dto?.refresh_token);
   }
 
   @Get('me')
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Get current authenticated user' })
-  async getMe(@Req() req: any) {
+  getMe(@Req() req: AuthenticatedRequest) {
     return req.user;
   }
 }
