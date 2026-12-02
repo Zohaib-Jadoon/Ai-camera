@@ -13,7 +13,7 @@ describe('application dependency wiring', () => {
   it('boots the real module graph with a substituted database and no external connections', async () => {
     const values: Record<string, string> = {
       NODE_ENV: 'test',
-      DATABASE_URL: 'postgresql://test:test@127.0.0.1:1/test',
+      DATABASE_URL: 'postgresql://test@127.0.0.1:1/test',
       JWT_SECRET: 'test-only-jwt-secret-for-module-wiring',
       JWT_REFRESH_SECRET: 'test-only-refresh-secret-for-module-wiring',
       AI_ENGINE_KEY: 'test-only-engine-key',

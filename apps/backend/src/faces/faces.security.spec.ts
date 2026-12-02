@@ -36,6 +36,7 @@ describe('face enrollment privacy over HTTP', () => {
       findOne: jest.fn().mockResolvedValue({ id: 'person', name: 'Test' }),
       addEmbedding: jest.fn().mockResolvedValue({ id: 'embedding' }),
       updatePerson: jest.fn().mockResolvedValue({ id: 'person' }),
+      getUnknownFaces: jest.fn().mockResolvedValue([]),
       getAllEmbeddings: jest
         .fn()
         .mockResolvedValue([
@@ -92,6 +93,33 @@ describe('face enrollment privacy over HTTP', () => {
       .get('/faces/embeddings')
       .expect(200);
     expect(faces.getAllEmbeddings).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    '/faces/persons',
+    '/faces/persons/person',
+    '/faces/events',
+    '/faces/unknown',
+  ])(
+    'denies VIEWER read access to biometric directory and events: %s',
+    async (endpoint) => {
+      role = 'VIEWER';
+      await request(app.getHttpServer() as Parameters<typeof request>[0])
+        .get(endpoint)
+        .expect(403);
+    },
+  );
+
+  it.each([
+    '/faces/persons',
+    '/faces/persons/person',
+    '/faces/events',
+    '/faces/unknown',
+  ])('permits SECURITY_OPERATOR access to %s', async (endpoint) => {
+    role = 'SECURITY_OPERATOR';
+    await request(app.getHttpServer() as Parameters<typeof request>[0])
+      .get(endpoint)
+      .expect(200);
   });
 
   it.each(['/faces/persons', '/faces/persons/person/upload-image'])(

@@ -13,6 +13,9 @@
   "devDependencies": {
     "typescript": "^5.8.2"
   },
+  "overrides": {
+    "ws": "^8.23.1"
+  },
   "optionalDependencies": {
     "lightningcss-win32-x64-msvc": "^1.32.0"
   }

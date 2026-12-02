@@ -47,6 +47,7 @@ export class FacesController {
   ) {}
 
   @Get('persons')
+  @Roles(Role.ADMIN, Role.SECURITY_OPERATOR)
   @ApiOperation({ summary: 'List known persons (paginated)' })
   findAllPersons(@Query() query: FindPersonsQueryDto) {
     return this.facesService.findAllPersons(
@@ -57,6 +58,7 @@ export class FacesController {
   }
 
   @Get('persons/:id')
+  @Roles(Role.ADMIN, Role.SECURITY_OPERATOR)
   @ApiOperation({ summary: 'Get a single person' })
   findOne(@Param('id') id: string) {
     return this.facesService.findOne(id);
@@ -183,12 +185,14 @@ export class FacesController {
   }
 
   @Get('events')
+  @Roles(Role.ADMIN, Role.SECURITY_OPERATOR)
   @ApiOperation({ summary: 'Get face recognition events' })
   getFaceEvents(@Query() query: FindFaceEventsQueryDto) {
     return this.facesService.getFaceEvents(query.cameraId, query.limit ?? 50);
   }
 
   @Get('unknown')
+  @Roles(Role.ADMIN, Role.SECURITY_OPERATOR)
   @ApiOperation({ summary: 'Get unidentified face events' })
   getUnknownFaces() {
     return this.facesService.getUnknownFaces();
