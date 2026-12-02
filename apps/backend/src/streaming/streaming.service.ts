@@ -23,7 +23,7 @@ export class StreamingService {
       );
     }
     return new Promise((resolve) => {
-      const probe = spawn('ffprobe', [
+      const probe = spawn(process.env.FFPROBE_PATH || 'ffprobe', [
         '-v',
         'error',
         '-rtsp_transport',

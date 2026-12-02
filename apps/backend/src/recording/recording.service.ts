@@ -191,7 +191,7 @@ export class RecordingService implements OnModuleDestroy {
           return;
         }
         const command = ffmpeg(url)
-          .setFfmpegPath(this.config.get('FFMPEG_PATH', ffmpegPath))
+          .setFfmpegPath(this.config.get<string>('FFMPEG_PATH') || ffmpegPath)
           .inputOptions(['-rtsp_transport', 'tcp', '-rw_timeout', '10000000'])
           .outputOptions([
             '-t',

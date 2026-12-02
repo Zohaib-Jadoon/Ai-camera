@@ -38,6 +38,9 @@ services:
       STORAGE_PATH: /app/snapshots
       ALLOW_SELF_REGISTRATION: 'false'
       ALLOW_LEGACY_CAMERA_CREDENTIALS: ${ALLOW_LEGACY_CAMERA_CREDENTIALS:-true}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_FROM: ${SMTP_FROM:-noreply@madadvision.ai}
     secrets: [application]
     volumes: ["spool:/app/spool", "snapshots:/app/snapshots"]
     depends_on:

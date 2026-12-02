@@ -420,7 +420,7 @@ Core Prisma models (all use UUID primary keys):
 
 ```bash
 cd apps/backend
-npm run test           # Jest — 40 test suites (*.spec.ts in src/)
+npm run test           # Jest — 41 test suites (*.spec.ts in src/)
 npm run test:cov       # with coverage report
 npm run test:e2e       # e2e tests in test/ directory (/api prefix + ValidationPipe)
 ```

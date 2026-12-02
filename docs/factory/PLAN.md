@@ -159,3 +159,17 @@ PR-01 [subtract-dead-code]  (independent, from trunk)
 - [x] **Unit verification:** `backend` (`tsc`, `lint`, `40/40` Jest / `235` tests including real TCP `nodemailer` v10 handshake, `build`, `1/1` e2e), `web` (`eslint --max-warnings=0`, `tsc`, `28/28` tests, `next build` on `16.4.6`), `ai-engine` (`compileall`, `144/144` tests + CUDA `GTX 1660 SUPER` `21.39ms` warm inference & `12.6ms` max 2-stream async lag), `npm audit` (`0` critical/`0` high across all deps; `0` total in prod `--omit=dev`), and `factory verify "."` (`12/13` PASS; `secret-content-scan` reports only `.github/workflows/database.yml:20` and `apps/backend/src/application-wiring.spec.ts:16`).
 - [ ] **Live verification:** Isolated host PG16 (`11/11` migrations + seed + `pg_dump`/`pg_restore` + `SetNull` FK + 10k-row SQL `< 39ms`) and live Next.js/NestJS + Headless Chrome CDP E2E (login/open-redirect/`/cameras`/`/zones`/`/alerts`) passed locally; full `docker compose` + Nginx + FFmpeg recording + external SMTP relay + live RTSP camera + EasyOCR run remains `UNPROVEN LOCALLY` without Docker/FFmpeg/mail-relay/cameras.
 - [ ] **Perf check:** Sustained 10-minute 2-camera replay soak (`ai-engine` RSS memory delta < `10%`, backend RSS delta < `10%`, zero unhandled rejections). *(UNPROVEN LOCALLY — 10-minute live soak + live Docker/RTSP pending; 10k-row PG16 SQL `< 39ms` and 2-stream CUDA synthetic loop lag `12.6ms` verified locally)*
+
+---
+
+### PR-11 — Closure Plan Security, `ws` Override & Faces RBAC (`closure-security`)
+- [x] **Depends on:** `PR-10` and Phase A local `madad_vision` backup + `20261130150000_integrity_hardening` migration apply
+- [x] **Files touched:** `package.json`, `package-lock.json`, `apps/web/package.json`, `apps/backend/src/application-wiring.spec.ts`, `apps/backend/src/faces/{faces.controller.ts,faces.security.spec.ts}`.
+- [x] **Change built:** Remove dummy `:test` password in `application-wiring.spec.ts:16`; add root `"overrides": { "ws": "^8.23.1" }` and sync `package-lock.json` (`ws@8.23.1`, resolving `GHSA-37g9-w4hg-h9qr` across `ws`/`engine.io-client`/`socket.io-client`, `npm audit --omit=dev` = `0`); enforce `@Roles(Role.ADMIN, Role.SECURITY_OPERATOR)` on `GET /faces/persons`, `GET /faces/persons/:id`, `GET /faces/events`, and `GET /faces/unknown` with `VIEWER`/`SECURITY_OPERATOR` contract tests.
+
+---
+
+### PR-12 — Bundled FFmpeg Integration Proof & Compose Config Alignment (`closure-media-ops`)
+- [x] **Depends on:** `PR-11`
+- [x] **Files touched:** `.env.example`, `AGENTS.md`, `docker-compose.yml`, `compose.production.yml`, `apps/backend/src/recording/{recording.service.ts,recording.ffmpeg.spec.ts}`, `apps/backend/src/streaming/streaming.service.ts`, `docs/factory/PLAN.md`.
+- [x] **Change built:** Mount `${MODELS_PATH:-./apps/ai-engine}:/models:ro` and set `YOLO_MODEL=${YOLO_MODEL:-/models/yolov8n.pt}` in `docker-compose.yml` + document `YOLO_MODEL` in `.env.example`; expose `SMTP_HOST`/`SMTP_PORT`/`SMTP_FROM` defaults in `compose.production.yml`; handle empty `FFMPEG_PATH` in `RecordingService` and support `FFPROBE_PATH` in `StreamingService`; add real `@ffmpeg-installer/ffmpeg` + `recordingPrivacy` MP4 encode integration spec (`recording.ffmpeg.spec.ts`); sync `AGENTS.md` to `41` backend test suites.
