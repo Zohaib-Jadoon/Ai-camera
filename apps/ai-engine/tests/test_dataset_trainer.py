@@ -124,7 +124,7 @@ class DatasetTrainerTests(unittest.TestCase):
         self.assertTrue(deployed_path.exists())
 
         registry = ModelRegistry()
-        self.assertEqual(registry.resolve("weapon_detection"), str(deployed_path))
+        self.assertEqual(Path(registry.resolve("weapon_detection")).resolve(), deployed_path.resolve())
         snapshot = registry.snapshot()
         self.assertIn("weapon_detection", snapshot)
         self.assertEqual(snapshot["weapon_detection"]["sop_name"], "weapon_detection")

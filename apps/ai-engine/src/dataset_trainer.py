@@ -450,7 +450,7 @@ class DatasetTrainer:
             map50=map50,
             message=f"Training finished successfully. Model deployed as '{self.sop_name}.pt'.",
         )
-        return dest_model
+        return dest_model.resolve()
 
 
 
