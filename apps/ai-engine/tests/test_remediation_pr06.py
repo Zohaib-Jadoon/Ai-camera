@@ -39,7 +39,8 @@ def _get_main_module():
         return sys.modules['src.main']
     import src.clip_engine as clip_mod
     import src.face_engine as face_mod
-    with patch.object(detector_module.Detector, 'load_model', return_value=None), \
+    with patch.dict(os.environ, {'AI_ENGINE_KEY': os.environ.get('AI_ENGINE_KEY') or 'unit-test-engine-key'}), \
+         patch.object(detector_module.Detector, 'load_model', return_value=None), \
          patch.object(face_mod, 'INSIGHTFACE_AVAILABLE', False), \
          patch.object(clip_mod.CLIPSearchEngine, '_load_model', return_value=None):
         return importlib.import_module('src.main')
@@ -325,41 +326,79 @@ class MainOrchestrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('REVIEW REQUIRED', payload['alert_title'])
 
 
+class _StubTensor:
+    """Minimal numpy-backed tensor stub used when PyTorch is absent in CI."""
+    def __init__(self, arr):
+        self._arr = np.asarray(arr)
+
+    def unsqueeze(self, axis):
+        return _StubTensor(np.expand_dims(self._arr, axis))
+
+    def to(self, _device):
+        return self
+
+    def cpu(self):
+        return self
+
+    def numpy(self):
+        return self._arr
+
+    def flatten(self):
+        return _StubTensor(self._arr.flatten())
+
+
+def _stub_torch_module():
+    import contextlib
+    return SimpleNamespace(
+        float32=np.float32,
+        long=np.int64,
+        no_grad=contextlib.nullcontext,
+        zeros=lambda shape, dtype=None: _StubTensor(np.zeros(shape, dtype=dtype or np.float32)),
+        tensor=lambda data, dtype=None: _StubTensor(np.array(data, dtype=dtype or np.float32)),
+    )
+
+
 class ConcurrencyAndEngineTests(unittest.TestCase):
     def test_clip_engine_locks_iso_timestamps_score_and_truncate(self):
-        import torch
-        with patch.object(CLIPSearchEngine, '_load_model'):
-            engine = CLIPSearchEngine(CLIPConfig(index_interval_sec=0.0, min_similarity=0.0))
-        engine._loaded = True
-        engine._device = 'cpu'
-        engine._preprocess = lambda img: torch.zeros((3, 224, 224))
-        emb_tensor = torch.tensor([[1.0, 0.0]], dtype=torch.float32)
-        engine._model = SimpleNamespace(
-            encode_image=lambda x: emb_tensor,
-            encode_text=lambda x: emb_tensor,
-        )
-        seen_kwargs = []
+        try:
+            import torch  # noqa: F401
+            torch_patch = None
+        except ImportError:
+            torch = _stub_torch_module()
+            torch_patch = patch.dict('sys.modules', {'torch': torch})
+        with torch_patch or patch.dict('sys.modules', {}):
+            with patch.object(CLIPSearchEngine, '_load_model'):
+                engine = CLIPSearchEngine(CLIPConfig(index_interval_sec=0.0, min_similarity=0.0))
+            engine._loaded = True
+            engine._device = 'cpu'
+            engine._preprocess = lambda img: torch.zeros((3, 224, 224))
+            emb_tensor = torch.tensor([[1.0, 0.0]], dtype=torch.float32)
+            engine._model = SimpleNamespace(
+                encode_image=lambda x: emb_tensor,
+                encode_text=lambda x: emb_tensor,
+            )
+            seen_kwargs = []
 
-        def fake_tokenize(texts, truncate=False):
-            seen_kwargs.append(truncate)
-            return torch.zeros((1, 77), dtype=torch.long)
+            def fake_tokenize(texts, truncate=False):
+                seen_kwargs.append(truncate)
+                return torch.zeros((1, 77), dtype=torch.long)
 
-        engine._tokenize = fake_tokenize
+            engine._tokenize = fake_tokenize
 
-        def worker(idx):
-            self.assertTrue(engine.index_frame(np.zeros((16, 16, 3), dtype=np.uint8), f'cam-{idx}', [{'object_type': 'person'}]))
-            res = engine.search('person walking ' * 30)
-            self.assertTrue(res)
-            self.assertEqual(res[0]['similarity'], res[0]['score'])
-            datetime.fromisoformat(res[0]['timestamp'])
+            def worker(idx):
+                self.assertTrue(engine.index_frame(np.zeros((16, 16, 3), dtype=np.uint8), f'cam-{idx}', [{'object_type': 'person'}]))
+                res = engine.search('person walking ' * 30)
+                self.assertTrue(res)
+                self.assertEqual(res[0]['similarity'], res[0]['score'])
+                datetime.fromisoformat(res[0]['timestamp'])
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            list(pool.map(worker, range(8)))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(worker, range(8)))
 
-        self.assertTrue(all(seen_kwargs))
-        stats = engine.get_index_stats()
-        self.assertEqual(stats['total_frames'], 8)
-        datetime.fromisoformat(stats['oldest'])
+            self.assertTrue(all(seen_kwargs))
+            stats = engine.get_index_stats()
+            self.assertEqual(stats['total_frames'], 8)
+            datetime.fromisoformat(stats['oldest'])
 
     def test_forecast_engine_per_camera_filtering_and_concurrency(self):
         engine = ForecastEngine(ForecastConfig(min_data_points=4))

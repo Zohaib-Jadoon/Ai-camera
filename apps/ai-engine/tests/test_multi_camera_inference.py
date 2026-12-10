@@ -1,6 +1,7 @@
 """Regression and integration tests for multi-camera concurrent inference and threat tracking."""
 import concurrent.futures
 import importlib
+import os
 import threading
 import time
 import unittest
@@ -26,7 +27,8 @@ _sys.modules.setdefault('src.tracker', tracker_module)
 with patch.object(detector_module.Detector, 'load_model', return_value=None):
     import src.face_engine as face_mod
     import src.clip_engine as clip_mod
-    with patch.object(face_mod, 'INSIGHTFACE_AVAILABLE', False), \
+    with patch.dict(os.environ, {'AI_ENGINE_KEY': os.environ.get('AI_ENGINE_KEY') or 'unit-test-engine-key'}), \
+         patch.object(face_mod, 'INSIGHTFACE_AVAILABLE', False), \
          patch.object(clip_mod.CLIPSearchEngine, '_load_model', return_value=None):
         import src.main as main_module
     main_module.detector._loaded = False
